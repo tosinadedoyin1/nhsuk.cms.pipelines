@@ -1,0 +1,113 @@
+parameters:
+  - name: azureSubscription
+    type: string
+  - name: DBName
+    type: string
+  - name: env
+    type: string
+  - name: region
+    type: string
+    default: "uks"
+  - name: vaultName
+    type: string
+
+steps:
+  # Download latest DB dump from storage container
+  - task: AzureCLI@2
+    displayName: "Download latest DB dump from storage container"
+    inputs:
+      azureSubscription: 'nhsuk-cms-int'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -e
+        
+        echo "Downloading latest database dump from integration storage container"
+        echo "Storage Account: nhsukcmsstintuks"
+        echo "Container: nhsuk-cms-dbdump"
+        
+        # Download the latest blob from integration storage
+        az storage blob download \
+          --account-name nhsukcmsstintuks \
+          --container-name nhsuk-cms-dbdump \
+          --name db-dump-latest.dump \
+          --file $(Build.SourcesDirectory)/db-dump.dump \
+          --only-show-errors
+        
+        echo "Database dump downloaded successfully"
+        ls -lh $(Build.SourcesDirectory)/db-dump.dump
+
+  - task: AzureCLI@2
+    displayName: "Sync database from production dump"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -eu
+        # Get Azure AD access token for PostgreSQL authentication
+        export ACCESS_TOKEN=$(az account get-access-token --resource https://ossrdbms-aad.database.windows.net --query accessToken -o tsv)
+        export PGPASSWORD=$(az keyvault secret show --name DBSuperAdminPass --vault-name ${{ parameters.vaultName }} --query value -o tsv)
+        export PGUSERNAME=cmsadmin
+        export SERVER_FQDN=$(az postgres flexible-server show --name nhsuk-cms-psql-${{ parameters.env }}-${{ parameters.region }} --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} | jq -r .fullyQualifiedDomainName)
+        echo "Accessing server '$SERVER_FQDN' as user '$PGUSERNAME'"
+        echo "Terminating all connections to ${{ parameters.DBName }}"
+        psql \
+          --host=$SERVER_FQDN \
+          --port=5432 \
+          --username=$PGUSERNAME \
+          --dbname=postgres \
+          --command="SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${{ parameters.DBName }}';"
+
+        echo "Dropping database ${{ parameters.DBName }}"
+        psql \
+          --host=$SERVER_FQDN \
+          --port=5432 \
+          --username=$PGUSERNAME \
+          --dbname=postgres \
+          --command="DROP DATABASE IF EXISTS ${{ parameters.DBName }};"
+
+        echo "Creating database ${{ parameters.DBName }}"
+        psql \
+          --host=$SERVER_FQDN \
+          --port=5432 \
+          --username=$PGUSERNAME \
+          --dbname=postgres \
+          --command="CREATE DATABASE ${{ parameters.DBName }}";
+
+        echo "Restoring database dump to database: ${{ parameters.DBName }}"
+        pg_restore \
+          --host=$SERVER_FQDN \
+          --port=5432 \
+          --username=$PGUSERNAME \
+          --no-owner \
+          --no-acl \
+          --dbname=${{ parameters.DBName }} \
+          ./db-dump.dump
+
+        echo "Confirming permissions for wagtail and readonly roles"
+        psql \
+          --host=$SERVER_FQDN \
+          --port=5432 \
+          --username=$PGUSERNAME \
+          --dbname=${{ parameters.DBName }} \
+          --command="
+            GRANT ALL PRIVILEGES ON DATABASE \"${{ parameters.DBName }}\" TO wagtail;
+            GRANT ALL PRIVILEGES ON SCHEMA public TO wagtail;
+            GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO wagtail;
+            GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO wagtail;
+            
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO wagtail;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO wagtail;
+
+            GRANT CONNECT ON DATABASE ${{ parameters.DBName }} TO readonly;
+            GRANT USAGE ON SCHEMA public TO readonly;
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO readonly;
+            GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO readonly;
+
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO readonly;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON SEQUENCES TO readonly;
+
+            ALTER DEFAULT PRIVILEGES FOR ROLE wagtail IN SCHEMA public GRANT SELECT ON TABLES TO readonly;
+            ALTER DEFAULT PRIVILEGES FOR ROLE wagtail IN SCHEMA public GRANT SELECT ON SEQUENCES TO readonly;
+          "

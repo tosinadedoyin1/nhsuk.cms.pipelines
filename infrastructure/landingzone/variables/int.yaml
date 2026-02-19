@@ -1,0 +1,13 @@
+variables:
+  environmentName: "Integration"
+  environmentShortName: "int"
+  serviceConnection: "nhsuk-cms-int"
+  subscriptionId: "b9f7bebc-ca49-4b8e-b38a-aeeeefb95293"
+  azureRegion: "UKSouth"
+  azureRegionShortCode: "uks"
+
+  # Platform (shared) resources provisioned by subscription vending
+  platformResourceGroupName: "nhsuk-cms-platform-rg-${{lower(variables.environmentShortName)}}-${{lower(variables.azureRegionShortCode)}}"
+  platformStorageAccountName: "cmstfst${{lower(variables.environmentShortName)}}${{lower(variables.azureRegionShortCode)}}"
+  platformTfContainerName: "tfstate"
+  platformTfStateFileKey: "terraform.tfstate" 

@@ -1,0 +1,99 @@
+# Build from our Dockerfile and push to specified subscription/ACR
+
+parameters:
+  - name: acrEnvironment
+    type: string
+  - name: environment
+    type: string
+  - name: continueOnError
+    type: boolean
+    default: false
+  - name: region
+    type: string
+    default: 'uks'
+
+
+steps:
+# Ensure no sensitive information (e.g., API keys, passwords) is committed to the repository. If secrets are found, the pipeline will fail.
+- task: Gitleaks@3
+  inputs:
+    scanlocation: '.'
+    configtype: 'custom'
+    configfile: '.husky/gitleaks/config/gitleaks.toml'
+    scanmode: 'directory'
+    uploadresults: false
+    reportformat: 'sarif'
+    verbose: true
+
+# Construct suitable tags for the Docker image:
+# - All builds are tagged with their 8 digit commit SHA.
+# - Builds merged to main are tagged 'latest' until the next PR is merged.
+# - Tagged builds are tagged with the tag name but assume the commit has been built into the ACR already.
+- template: /azure-pipelines/templates/image-tags.yaml
+
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: 'nhsuk-cms-${{parameters.acrEnvironment}}'
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      set -euo pipefail
+      ACR="nhsukcmsappacr${{ parameters.acrEnvironment }}${{ parameters.region }}"
+      IMAGE_CMS="${ACR}.azurecr.io/nhsuk/nhsuk-cms"
+      IMAGE_HAPROXY="${ACR}.azurecr.io/nhsuk/haproxy-front-door"
+      BASE_HAPROXY="${ACR}.azurecr.io/haproxy:latest"
+      SHA_TAG="$(setTags.DockerTagSHA)"
+      RELEASE_TAG="$(setTags.ReleaseTag)"
+      SOURCE_BRANCH="$(Build.SourceBranch)"
+      echo "Logging into ACR: ${ACR}"
+      az acr login --name "${ACR}"
+
+      if [[ "${SOURCE_BRANCH}" == refs/tags/* ]]; then
+        if [[ -z "${RELEASE_TAG}" ]]; then
+          echo "Release tag not provided; nothing to retag."
+          exit 0
+        fi
+
+        echo "Release build detected for tag ${RELEASE_TAG}; pulling existing images for retagging."
+        echo "Pulling ${IMAGE_CMS}:${SHA_TAG}"
+        docker pull "${IMAGE_CMS}:${SHA_TAG}"
+        echo "Tagging ${IMAGE_CMS}:${SHA_TAG} as ${RELEASE_TAG}"
+        docker tag "${IMAGE_CMS}:${SHA_TAG}" "${IMAGE_CMS}:${RELEASE_TAG}"
+        docker push "${IMAGE_CMS}:${RELEASE_TAG}"
+
+        echo "Pulling ${IMAGE_HAPROXY}:${SHA_TAG}"
+        docker pull "${IMAGE_HAPROXY}:${SHA_TAG}"
+        echo "Tagging ${IMAGE_HAPROXY}:${SHA_TAG} as ${RELEASE_TAG}"
+        docker tag "${IMAGE_HAPROXY}:${SHA_TAG}" "${IMAGE_HAPROXY}:${RELEASE_TAG}"
+        docker push "${IMAGE_HAPROXY}:${RELEASE_TAG}"
+        exit 0
+      fi
+
+      echo "Building image ${IMAGE_CMS}:${SHA_TAG}"
+      DOCKER_BUILDKIT=1 docker build --progress=plain --pull --build-arg BUILDKIT_INLINE_CACHE=1 -t "${IMAGE_CMS}:${SHA_TAG}" .
+
+      echo "Pushing image tag ${SHA_TAG}"
+      docker push "${IMAGE_CMS}:${SHA_TAG}"
+
+      echo "Building HAProxy image ${IMAGE_HAPROXY}:${SHA_TAG}"
+      pushd infrastructure/haproxy >/dev/null
+      DOCKER_BUILDKIT=1 docker build --progress=plain --pull --build-arg BASE_IMAGE=${BASE_HAPROXY} -t "${IMAGE_HAPROXY}:${SHA_TAG}" .
+      popd >/dev/null
+
+      echo "Pushing HAProxy image tag ${SHA_TAG}"
+      docker push "${IMAGE_HAPROXY}:${SHA_TAG}"
+
+      if [[ "${SOURCE_BRANCH}" == "refs/heads/main" ]]; then
+        echo "Tagging ${IMAGE_CMS}:${SHA_TAG} as latest"
+        docker tag "${IMAGE_CMS}:${SHA_TAG}" "${IMAGE_CMS}:latest"
+        docker push "${IMAGE_CMS}:latest"
+
+        echo "Tagging ${IMAGE_HAPROXY}:${SHA_TAG} as latest"
+        docker tag "${IMAGE_HAPROXY}:${SHA_TAG}" "${IMAGE_HAPROXY}:latest"
+        docker push "${IMAGE_HAPROXY}:latest"
+      else
+        echo "No additional tags to push for branch ${SOURCE_BRANCH}"
+      fi
+  condition: succeeded()
+  displayName: 'Docker build and push (landing zone)'
+  continueOnError: ${{ parameters.continueOnError }}

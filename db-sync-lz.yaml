@@ -1,0 +1,152 @@
+pool:
+  vmImage: "ubuntu-latest"
+
+parameters:
+  - name: sourceEnvironment
+    displayName: 'Source Production Database'
+    type: string
+    default: 'aks'
+    values:
+      - aks
+      - lz
+
+  - name: destinationSubscription
+    displayName: 'Destination Subscription'
+    type: string
+    default: 'int'
+    values:
+      - feat
+      - int
+      - stag
+      - prod
+
+  - name: destinationEnvironmentName
+    displayName: 'Destination Environment Name'
+    type: string
+    default: ''
+
+  - name: performDownload
+    displayName: 'Download Database from Production'
+    type: boolean
+    default: true
+
+  - name: performUpload
+    displayName: 'Upload Database to Destination'
+    type: boolean
+    default: true
+
+trigger: none
+
+resources:
+  repositories:
+    - repository: cms
+      type: github
+      name: nhsuk/nhsuk.cms
+      endpoint: nhsuk
+
+variables:
+  - name: performDownload
+    value: ${{ parameters.performDownload }}
+
+stages:
+  - stage: DownloadFromSource
+    displayName: "Download Database from Production"
+    condition: eq('${{ parameters.performDownload }}', true)
+    jobs:
+      - job: DownloadDB_AKS
+        displayName: 'Download from AKS Production'
+        condition: eq('${{ parameters.sourceEnvironment }}', 'aks')
+        steps:
+          - template: templates/db-sync-download-lz.yaml
+            parameters:
+              azureSubscriptionProd: 'nhsuk-cms-dev-rg-connection'
+              vaultName: 'nhsuk-cms-kv-prodread'
+              sourceEnvironment: 'aks'
+              isLandingZone: false
+      
+      - job: DownloadDB_LZ
+        displayName: 'Download from LZ Production'
+        condition: eq('${{ parameters.sourceEnvironment }}', 'lz')
+        steps:
+          - template: templates/db-sync-download-lz.yaml
+            parameters:
+              azureSubscriptionProd: 'nhsuk-cms-prod'
+              vaultName: 'nhsuk-cmsapp-kv-prod-uks'
+              sourceEnvironment: 'lz'
+              isLandingZone: true
+
+  - stage: CopyToFeatureDB
+    displayName: "Copy to Feature Database"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'feat'))
+    jobs:
+      - job: DBPaste
+        steps:
+          - template: templates/db-sync-upload-lz.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-feat"
+              DBName: nhsuk_cms
+              env: ${{ coalesce(parameters.destinationEnvironmentName, 'feat') }}
+              vaultName: 'nhsuk-cms-kv-${{ parameters.destinationEnvironmentName }}-uks'
+
+  - stage: CopyToIntegrationDB
+    displayName: "Copy to Integration Database"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'int'))
+    jobs:
+      - deployment: DBPaste
+        environment: 'int'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/db-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-int"
+                    DBName: nhsuk_cms
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'int') }}
+                    vaultName: "nhsuk-cmsapp-kv-int-uks"
+
+  - stage: CopyToStagingDB
+    displayName: "Copy to Staging Database"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'stag'))
+    jobs:
+      - deployment: DBPaste
+        environment: 'stag'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/db-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-stag"
+                    DBName: nhsuk_cms
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'stag') }}
+                    vaultName: "nhsuk-cmsapp-kv-stag-uks"
+
+  - stage: CopyToProductionDB
+    displayName: "Copy to Production Database"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'prod'))
+    jobs:
+      - deployment: DBPaste
+        environment: 'prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/db-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-prod"
+                    DBName: nhsuk_cms
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'prod') }}
+                    vaultName: "nhsuk-cmsapp-kv-prod-uks"

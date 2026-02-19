@@ -1,0 +1,104 @@
+parameters:
+  - name: azureSubscription
+    type: string
+  - name: env
+    type: string
+  - name: region
+    type: string
+    default: "uks"
+  - name: storageAccount
+    type: string
+  - name: containerName
+    type: string
+    default: "nhsuk-cms"
+
+steps:
+  # Generate SAS token for source container (LZ Integration) using integration subscription
+  - task: AzureCLI@2
+    displayName: "Generate SAS token for LZ integration container"
+    name: GenerateSourceSASToken
+    inputs:
+      azureSubscription: 'nhsuk-cms-int'
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -eu
+        
+        # Calculate expiry time (1 hour from now)
+        expiry=$(date -u -d "1 hour" '+%Y-%m-%dT%H:%MZ')
+        
+        echo "Generating SAS token for nhsukcmsstintuks/nhsuk-cms-asset-sync"
+        echo "Token will expire at: $expiry"
+        
+        # Generate SAS token with read and list permissions
+        sas_token=$(az storage container generate-sas \
+          --account-name nhsukcmsstintuks \
+          --name nhsuk-cms-asset-sync \
+          --permissions rl \
+          --expiry $expiry \
+          --only-show-errors \
+          --output tsv)
+        
+        echo "SAS token generated successfully"
+        echo "##vso[task.setvariable variable=SourceSASToken;isOutput=true;issecret=true]$sas_token"
+
+  # Create destination container and sync blobs using destination subscription
+  - task: AzureCLI@2
+    displayName: "Create destination container and sync blobs"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -eu
+        
+        echo "Syncing blobs from LZ Integration to ${{ parameters.env }} environment"
+        echo "Source Storage Account: nhsukcmsstintuks"
+        echo "Source Container: nhsuk-cms-asset-sync"
+        echo "Destination Storage Account: ${{ parameters.storageAccount }}"
+        echo "Destination Container: ${{ parameters.containerName }}"
+        
+        # Check if destination container exists
+        echo "Checking if container ${{ parameters.containerName }} exists in ${{ parameters.storageAccount }}"
+        
+        container_exists=$(az storage container exists \
+          --account-name ${{ parameters.storageAccount }} \
+          --name ${{ parameters.containerName }} \
+          --only-show-errors \
+          --output tsv)
+        
+        if [ "$container_exists" = "False" ]; then
+          echo "Container does not exist. Creating container ${{ parameters.containerName }}..."
+          az storage container create \
+            --account-name ${{ parameters.storageAccount }} \
+            --name ${{ parameters.containerName }} \
+            --only-show-errors
+          echo "Container created successfully"
+        else
+          echo "Container ${{ parameters.containerName }} already exists"
+        fi
+        
+        # Get the source SAS token from previous step
+        source_sas="$(GenerateSourceSASToken.SourceSASToken)"
+        source_url="https://nhsukcmsstintuks.blob.core.windows.net/nhsuk-cms-asset-sync?$source_sas"
+        
+        # Generate SAS token for destination container with write permissions
+        echo "Generating SAS token for destination container"
+        dest_expiry=$(date -u -d "1 hour" '+%Y-%m-%dT%H:%MZ')
+        dest_sas=$(az storage container generate-sas \
+          --account-name ${{ parameters.storageAccount }} \
+          --name ${{ parameters.containerName }} \
+          --permissions rwl \
+          --expiry $dest_expiry \
+          --only-show-errors \
+          --output tsv)
+        
+        dest_url="https://${{ parameters.storageAccount }}.blob.core.windows.net/${{ parameters.containerName }}?$dest_sas"
+        
+        # Sync using azcopy with SAS tokens for both source and destination
+        echo "Using azcopy to sync blobs..."
+        azcopy sync "$source_url" "$dest_url" \
+          --recursive=true \
+          --delete-destination=false
+        
+        echo "Blob sync to ${{ parameters.env }} completed successfully"

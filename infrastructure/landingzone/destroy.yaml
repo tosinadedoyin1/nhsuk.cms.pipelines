@@ -1,0 +1,186 @@
+parameters:
+  - name: environment
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: infraPath
+    type: string
+  - name: reviewPrefixId
+    type: string
+  - name: requireManualApproval
+    type: boolean
+    default: true
+
+jobs:
+
+  # TF Plan Destroy
+  - job: plan_destroy
+    displayName: "Review env ${{ parameters.reviewPrefixId }} destroy plan"
+
+    variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{ lower(parameters.environment) }}.yaml"
+      - name: tfstateKey
+        value: ${{ format('terraform{0}.tfstate', parameters.reviewPrefixId) }}
+      - name: reviewEnv
+        value: "true"
+
+    steps:
+    - checkout: self
+      workspaceRepo: true
+      fetchDepth: 1
+
+    # Checkout the network spoke module repository which the terraform depends on. 
+    # Checking it out, persisting credentials and adding it to .gitconfig enables 
+    # authentication when executing terraform commands.
+    - checkout: network-spoke
+      persistCredentials: true
+      fetchDepth: 1
+    - checkout: wagtail-container-apps
+      persistCredentials: true
+      fetchDepth: 1
+
+    - script: |
+        echo "[credential \"https://github.com\"]"
+        tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+        tail -n 2 $(Build.SourcesDirectory)/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+      displayName: 'Combine git configurations'
+
+    - bash: |
+        echo "review_prefix_id   = ${{ parameters.reviewPrefixId }}"
+        echo "tfstateKey   = ${{ variables.tfstateKey }}"
+        echo "Manual approval required = ${{ parameters.requireManualApproval }}"
+      displayName: 'Review env Prefix Id'
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: ${{ parameters.terraformVersion }}
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+      displayName: 'Initialise Terraform'
+      inputs:
+        command: 'init'
+        workingDirectory: ${{ parameters.infraPath }}
+        backendServiceArm: ${{ variables.serviceConnection }}
+        backendAzureRmResourceGroupName: ${{ variables.platformResourceGroupName }}
+        backendAzureRmStorageAccountName: ${{ variables.platformStorageAccountName }}
+        backendAzureRmContainerName: ${{ variables.platformTfContainerName }}
+        backendAzureRmKey: ${{ variables.tfstateKey }}
+      env:
+        ARM_USE_AZUREAD: true
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+      displayName: 'Terraform Destroy Plan'
+      name: 'terraform_plan'
+      inputs:
+        command: 'plan'
+        workingDirectory: ${{ parameters.infraPath }}
+        commandOptions: >
+          -destroy
+          -var-file="environments/${{ parameters.environment }}.tfvars" 
+          -var="created_by=$(Build.RequestedFor)"
+          -var=review_env_enabled=${{ variables.reviewEnv }}
+          -var="review_prefix_id=${{ parameters.reviewPrefixId }}"
+          -out=destroy.tfplan
+        environmentServiceNameAzureRM: ${{ variables.serviceConnection }}
+      env:
+        ARM_USE_AZUREAD: true
+
+    - publish: '$(System.DefaultWorkingDirectory)/infrastructure/destroy.tfplan'
+      artifact: '$(System.JobAttempt)-destroy-plan-${{ parameters.reviewPrefixId }}'
+
+  # Manual Approval (Conditional - If the Manual run, manual approval required. No manual approval required for Batch job.)
+  - ${{ if eq(parameters.requireManualApproval, true) }}:
+    - job: manual_approval
+      displayName: "Manual Approval"
+      dependsOn: 
+        - plan_destroy
+      condition: and(succeeded(), eq(dependencies.plan_destroy.outputs['terraform_plan.changesPresent'], 'true'))
+      pool: 'server'
+      steps: 
+        - task: ManualValidation@0
+          displayName: 'Approve Terraform Destroy'
+          timeoutInMinutes: 1400
+          inputs:
+            instructions: |
+              You have requested a Terraform Destroy for ${{ parameters.reviewPrefixId }}.
+              
+              Review the Terraform Plan and make sure the resource group with review_prefix_id environment looks correct...
+            onTimeout: reject
+
+  # TF Apply Destroy
+  - deployment: terraform_destroy
+    displayName: "Review env ${{ parameters.reviewPrefixId }} destroy"
+    timeoutInMinutes: 70
+    dependsOn: 
+      - plan_destroy
+      - ${{ if eq(parameters.requireManualApproval, true) }}:
+        - manual_approval
+    condition: and(succeeded(), eq(dependencies.plan_destroy.outputs['terraform_plan.changesPresent'], 'true'))
+    environment: ${{ parameters.environment }}
+    variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{ lower(parameters.environment) }}.yaml"
+      - name: tfstateKey
+        value: ${{ format('terraform{0}.tfstate', parameters.reviewPrefixId) }}
+      - name: reviewEnv
+        value: "true"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - checkout: self
+              workspaceRepo: true
+              fetchDepth: 1
+
+            # Checkout the network spoke module repository which the terraform depends on. 
+            # Checking it out, persisting credentials and adding it to .gitconfig enables 
+            # authentication when executing terraform commands.
+            - checkout: network-spoke
+              persistCredentials: true
+              fetchDepth: 1
+            - checkout: wagtail-container-apps
+              persistCredentials: true
+              fetchDepth: 1
+
+            - script: |
+                echo "[credential \"https://github.com\"]"
+                tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+                tail -n 2 $(Build.SourcesDirectory)/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+              displayName: 'Combine git configurations'
+
+            - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+              displayName: 'Install Terraform'
+              inputs:
+                terraformVersion: ${{ parameters.terraformVersion }}
+
+            - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+              displayName: 'Initialise Terraform'
+              inputs:
+                command: 'init'
+                workingDirectory: ${{ parameters.infraPath }}
+                backendServiceArm: ${{ variables.serviceConnection }}
+                backendAzureRmResourceGroupName: ${{ variables.platformResourceGroupName }}
+                backendAzureRmStorageAccountName: ${{ variables.platformStorageAccountName }}
+                backendAzureRmContainerName: ${{ variables.platformTfContainerName }}
+                backendAzureRmKey: ${{ variables.tfstateKey }}
+              env:
+                ARM_USE_AZUREAD: true
+
+            - task: DownloadPipelineArtifact@2
+              inputs:
+                source: current
+                artifact: '$(System.JobAttempt)-destroy-plan-${{ parameters.reviewPrefixId }}'
+                patterns: '**/destroy.tfplan'
+                path: $(System.DefaultWorkingDirectory)/infrastructure
+
+            - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+              displayName: "Terraform Destroy"
+              timeoutInMinutes: 60
+              inputs:
+                command: apply
+                workingDirectory: ${{ parameters.infraPath }}
+                environmentServiceNameAzureRM: ${{ variables.serviceConnection }}
+                commandOptions: >
+                  -auto-approve ./destroy.tfplan
+              env:
+                ARM_USE_AZUREAD: true

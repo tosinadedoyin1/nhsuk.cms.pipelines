@@ -1,0 +1,419 @@
+# Helpful resources:
+# Azure Pipeline Variables - https://docs.microsoft.com/en-us/azure/devops/pipelines/process/variables?view=azure-devops&tabs=yaml%2Cbatch
+# Azure Stages - https://docs.microsoft.com/en-us/azure/devops/pipelines/process/stages?view=azure-devops&tabs=yaml
+# Test Code Coverage - https://docs.microsoft.com/en-us/azure/devops/pipelines/tasks/test/publish-code-coverage-results?view=azure-devops
+# Docker Image - https://docs.microsoft.com/azure/devops/pipelines/languages/docker
+# Helm Deployment - https://docs.microsoft.com/en-us/azure/devops/pipelines/tasks/deploy/helm-deploy?view=azure-devops
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+trigger:
+  batch: false
+  branches:
+    include:
+    - main
+    - refs/tags/*
+    - refs/heads/review/*
+  paths:
+    exclude:
+    - 'infrastructure/*'
+
+stages:
+# Build and push docker image to Azure container registry.
+- stage: Build
+  displayName: 'Build Image'
+  jobs:
+  - job: DockerBuild
+    steps:
+    - template: templates/docker-build.yaml
+
+# Review helm deployment stage
+- stage: ReviewDeployment
+  displayName: 'Review'
+  dependsOn:
+  - Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/review/'))
+  jobs:
+  # Create the Review database if it does not exist
+  - job: CreateDB
+    steps:
+    - template: templates/create-db.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-dev-rg-connection'
+        dbName: 'nhsuk-cms-review-$(Build.SourceBranchName)'
+        server: 'nhsuk-cms-psql-flex-dev-uks'
+        resourceGroup: 'nhsuk-cms-rg-dev-uks'
+  # Populate the Review database from the latest Production backup if it has just been created
+  - job: PopulateDB
+    dependsOn: CreateDB
+    variables:
+      reviewDbCreated: $[ dependencies.CreateDB.outputs['createdb.db_created'] ]
+    condition: and(succeeded(), eq(variables['reviewDbCreated'], 'true'))
+    steps:
+    - template: templates/retrieve-latest-prod-db-backup.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-dev-rg-connection'
+        keyVaultName: 'nhsuk-cms-kv-dev-uks'
+    - template: templates/db-sync-upload.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-dev-rg-connection'
+        VaultId: 'nhsuk-cms-kv-dev-uks'
+        DBName: 'nhsuk-cms-review-$(Build.SourceBranchName)'
+        Server: 'nhsuk-cms-psql-flex-dev-uks'
+        ResourceGroup: 'nhsuk-cms-rg-dev-uks'
+
+  # Deploy
+  - deployment: Deployment
+    dependsOn:
+    - PopulateDB
+    condition: in(dependencies.PopulateDB.result, 'Succeeded', 'Skipped')
+    environment: 'dev'
+    variables:
+      underscoredBranchName: $[replace(variables['Build.SourceBranchName'], '-', '_')]
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-dev-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-dev-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-dev-uksouth-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-dev-uksouth-nhsuk.nhsuk-cms'
+              environment: 'review'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-review-$(Build.SourceBranchName)-ns'
+              host: 'nhsuk-cms-$(Build.SourceBranchName).nhswebsite-dev.nhs.uk'
+              overrideValues: database.name=nhsuk_cms_review_$(underscoredBranchName)
+
+# Run Unit tests
+- stage: Test
+  displayName: 'Test Stage'
+  dependsOn: Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  jobs:
+  - job: Unit_Test
+    steps:
+    - template: templates/unit-test.yaml
+
+# Run Functional Tests
+- stage: APITestReview
+  displayName: 'API Test Stage: REVIEW'
+  dependsOn:
+  - Build
+  - ReviewDeployment
+  condition: succeeded()
+  jobs:
+  - job: Api_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/API/pw-content-api-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhsuk-cms-$(Build.SourceBranchName).nhswebsite-dev.nhs.uk'
+        tag: ''
+        parallelProcess: '6'
+
+- stage: FrontEndUITestReview
+  displayName: 'Front-End UI Test Stage: REVIEW (NHS)'
+  dependsOn:
+  - Build
+  - ReviewDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/NHS_UK_UI/pw-nhs-ui-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhsuk-cms-$(Build.SourceBranchName).nhswebsite-dev.nhs.uk'
+        tag: '@nhs_ui_regression'
+        parallelProcess: '6'
+
+- stage: WagtailAdminTestReview
+  displayName: 'Wagtail Admin Test Stage: REVIEW'
+  dependsOn:
+  - Build
+  - ReviewDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/Wagtail_Admin/pw-wgt-admin-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhsuk-cms-$(Build.SourceBranchName).nhswebsite-dev.nhs.uk/cms'
+        tag: 'smoke_bundle'
+        parallelProcess: '6'
+
+# Integration helm deployment stage
+- stage: IntDeployment
+  displayName: 'Integration'
+  dependsOn:
+  - Test
+  - Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  # Populate the Integration database from the latest Production backup
+  - job: PopulateDB
+    steps:
+    - template: templates/retrieve-latest-prod-db-backup.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-dev-rg-connection'
+        keyVaultName: 'nhsuk-cms-kv-dev-uks'
+    - template: templates/db-sync-upload.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-dev-rg-connection'
+        VaultId: 'nhsuk-cms-kv-dev-uks'
+        DBName: 'nhsuk-cms'
+        Server: 'nhsuk-cms-psql-flex-dev-uks'
+        ResourceGroup: 'nhsuk-cms-rg-dev-uks'
+  # Deploy
+  - deployment: Deployment
+    dependsOn:
+    - PopulateDB
+    environment: 'dev'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-dev-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-dev-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-dev-uksouth-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-dev-uksouth-nhsuk.nhsuk-cms'
+              environment: 'integration'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-ns'
+ 
+# Run Functional Tests
+- stage: APITestDev
+  displayName: 'API Test Stage: INT'
+  dependsOn:
+  - Build
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: Api_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/API/pw-content-api-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhswebsite-dev.nhs.uk'
+        tag: ''
+        parallelProcess: '6'
+
+- stage: FrontEndUITestDev
+  displayName: 'Front-End UI Test Stage: INT (NHS)'
+  dependsOn:
+  - Build
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/NHS_UK_UI/pw-nhs-ui-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhswebsite-dev.nhs.uk'
+        tag: '@nhs_ui_regression'
+        parallelProcess: '6'
+
+- stage: WagtailAdminTestDev
+  displayName: 'Wagtail Admin Test Stage: INT'
+  dependsOn:
+  - Build
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/Wagtail_Admin/pw-wgt-admin-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://nhswebsite-dev.nhs.uk/cms'
+        tag: 'smoke_bundle'
+        parallelProcess: '6'
+
+# Staging helm deployment stage
+- stage: StagDeployment
+  displayName: 'Staging'
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  dependsOn:
+  - Test
+  - Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'stag'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-staging-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-stag-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-stag-uksouth-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-stag-uksouth-nhsuk.nhsuk-cms'
+              environment: 'staging'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-ns'
+# Run Functional Tests
+- stage: APITestStage
+  displayName: 'API Test Stage: STAGE'
+  dependsOn:
+  - Build
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: Api_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/API/pw-content-api-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk'
+        tag: ''
+        parallelProcess: '6'
+
+- stage: FrontEndUITestStage
+  displayName: 'Front-End UI Test Stage: STAGE (NHS)'
+  dependsOn:
+  - Build
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/NHS_UK_UI/pw-nhs-ui-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk'
+        tag: '@nhs_ui_regression'
+        parallelProcess: '6'
+
+- stage: WagtailAdminTestStage
+  displayName: 'Wagtail Admin Test Stage: STAGE'
+  dependsOn:
+  - Build
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/Wagtail_Admin/pw-wgt-admin-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk/cms'
+        tag: 'smoke_bundle'
+        parallelProcess: '6'
+
+# Copy DB from prod in case we need to do a rollback
+- stage: CopyFromProdDB
+  displayName: 'Copy from Production Database'
+  dependsOn:
+  - StagDeployment
+  - Test
+  - Build
+  jobs:
+    - job: DBCopy
+      steps:
+        - template: templates/db-sync-download.yaml
+          parameters:
+            azureSubscription: 'nhsuk-cms-dev-rg-connection'
+            VaultId: 'nhsuk-cms-kv-prodread'
+
+# Production helm deployment stage
+- stage: ProdDeploymentUkSouth
+  displayName: 'Production Uk South'
+  dependsOn:
+  - CopyFromProdDB
+  - StagDeployment
+  - Test
+  - Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-prod-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-prod-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-prod-uksouth-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-prod-uksouth-nhsuk.nhsuk-cms'
+              environment: 'production'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-ns'
+
+# Production helm deployment stage
+- stage: ProdDeploymentUkWest
+  displayName: 'Production Uk West'
+  dependsOn:
+  - CopyFromProdDB
+  - StagDeployment
+  - Test
+  - Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-prod-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-prod-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-prod-ukwest-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-prod-ukwest-nhsuk.nhsuk-cms'
+              environment: 'disaster-recovery'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-ns'
+              overrideValues: |
+                database.host=nhsuk-cms-psql-flex-prod-ukw.postgres.database.azure.com
+                database.user=wagtail
+# After production deployments are successful, deploy to the drafts site
+- stage: Drafts
+  displayName: 'Drafts'
+  dependsOn:
+  - CopyFromProdDB
+  - Test
+  - Build
+  - StagDeployment
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setDockerTag.DockerTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'drafts'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/deployment.yaml
+            parameters:
+              azureSubscription: 'nhsuk-cms-staging-rg-connection'
+              keyVaultName: 'nhsuk-cms-kv-drafts-uks'
+              kubernetesServiceConnection: 'helm-nhsuk-platforms-aks-stag-uksouth-nhsuk.nhsuk-cms'
+              kubernetesServiceEndPoint: 'helm-nhsuk-platforms-aks-stag-uksouth-nhsuk.nhsuk-cms'
+              environment: 'drafts'
+              dockerTag: '$(DockerTag)'
+              namespace: 'nhsuk-cms-drafts-ns'

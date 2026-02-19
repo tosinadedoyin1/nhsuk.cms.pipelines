@@ -1,0 +1,57 @@
+parameters:
+- name: host
+  displayName: 'Host'
+  type: string
+  default: 'nhswebsite-dev.nhs.uk'
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+# This pipeline won't trigger on regular build
+trigger: none
+
+stages:
+- stage: RunStressTestMaxLoad
+  displayName: 'Run stress test max load'
+  jobs:
+  - job: stressTest 
+    steps:
+    - task: Bash@3
+      displayName: Execute JMeter tests
+      inputs:
+        targetType: filePath
+        filePath: './scripts/ci/stress-test.sh'
+        arguments: '$PWD stress-test-max-load.jmx ${{ parameters.host }}'
+        workingDirectory: jmeter
+        continueOnError: true
+    - task: PublishPipelineArtifact@1
+      continueOnError: true
+      displayName: Publish JMeter Report
+      inputs:
+        targetPath: jmeter/report
+        artifact: jmeter-max-load
+- stage: RunStressTestSpikeLoad
+  displayName: 'Run stress test spike load'
+  jobs:
+  - job: stressTest 
+    steps:
+    - task: Bash@3
+      displayName: Execute JMeter tests
+      inputs:
+        targetType: filePath
+        filePath: './scripts/ci/stress-test.sh'
+        arguments: '$PWD stress-test-load-spikes.jmx ${{ parameters.host }}'
+        workingDirectory: jmeter
+        failOnStderr: true
+    - task: PublishPipelineArtifact@1
+      displayName: Publish JMeter Report
+      inputs:
+        targetPath: jmeter/report
+        artifact: jmeter-spike-load

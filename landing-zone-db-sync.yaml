@@ -1,0 +1,133 @@
+pool:
+  vmImage: "ubuntu-latest"
+
+trigger: none
+
+parameters:
+  - name: deployToIntegration
+    type: boolean
+    default: false
+  - name: deployToStaging
+    type: boolean
+    default: false
+  - name: deployToProduction
+    type: boolean
+    default: false
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+stages:
+
+  - stage: CopyFromProdDB
+    displayName: "Copy from Production Database"
+    jobs:
+      - job: DBCopy
+        steps:
+          - template: templates/db-sync-download.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-dev-rg-connection"
+              VaultId: "nhsuk-cms-kv-prodread"
+
+  - stage: CopyToIntegrationDB
+    displayName: "Copy to Integration Database"
+    dependsOn:
+      - CopyFromProdDB
+    condition: and(succeeded(), eq('${{ parameters.deployToIntegration }}', true))
+    jobs:
+      - job: DBPaste
+        steps:
+          - template: templates/landing-zone-db-sync-upload.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-int"
+              DBName: nhsuk_cms
+              env: int
+
+  - stage: CopyToStagingDB
+    displayName: "Copy to Staging Database"
+    dependsOn:
+      - CopyFromProdDB
+    condition: and(succeeded(), eq('${{ parameters.deployToStaging }}', true))
+    jobs:
+      - job: DBPaste
+        steps:
+          - template: templates/landing-zone-db-sync-upload.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-stag"
+              DBName: nhsuk_cms
+              env: stag
+
+  - stage: CopyToProductionDB
+    displayName: "Copy to Production Database"
+    dependsOn:
+      - CopyFromProdDB
+    condition: and(succeeded(), eq('${{ parameters.deployToProduction }}', true))
+    jobs:
+      - job: DBPaste
+        steps:
+          - template: templates/landing-zone-db-sync-upload.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-prod"
+              DBName: nhsuk_cms
+              env: prod
+
+  - stage: RedeployAppToIntegration
+    displayName: "Redeploy App to Integration"
+    dependsOn:
+      - CopyToIntegrationDB
+    condition: and(succeeded(), eq('${{ parameters.deployToIntegration }}', true))
+    jobs:
+      - deployment: Deployment
+        environment: "int"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: infrastructure/landingzone/deploy-container-app-revision.yaml
+                  parameters:
+                    acrEnvironment: "int"
+                    baseEnv: "int"
+                    env: "int"
+                    dockertag: $(Build.BuildNumber)
+
+  - stage: RedeployAppToStaging
+    displayName: "Redeploy App to Staging"
+    dependsOn:
+      - CopyToStagingDB
+    condition: and(succeeded(), eq('${{ parameters.deployToStaging }}', true))
+    jobs:
+      - deployment: Deployment
+        environment: "stag"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: infrastructure/landingzone/deploy-container-app-revision.yaml
+                  parameters:
+                    acrEnvironment: "stag"
+                    baseEnv: "stag"
+                    env: "stag"
+                    dockertag: $(Build.BuildNumber)
+
+  - stage: RedeployAppToProduction
+    displayName: "Redeploy App to Production"
+    dependsOn:
+      - CopyToProductionDB
+    condition: and(succeeded(), eq('${{ parameters.deployToProduction }}', true))
+    jobs:
+      - deployment: Deployment
+        environment: "prod"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: infrastructure/landingzone/deploy-container-app-revision.yaml
+                  parameters:
+                    acrEnvironment: "prod"
+                    baseEnv: "prod"
+                    env: "prod"
+                    dockertag: $(Build.BuildNumber)

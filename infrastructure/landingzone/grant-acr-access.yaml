@@ -1,0 +1,75 @@
+parameters:
+- name: environment
+  type: string
+- name: reviewPrefixId
+  type: string
+- name: dependsOn
+  type: object
+  default: []
+
+jobs:
+- job: GrantAcrAccess
+  dependsOn: ${{ parameters.dependsOn }}
+  variables:
+    reviewPrefixId: ${{ parameters.reviewPrefixId }}
+  steps:
+  - task: AzureCLI@2
+    name: GetPrincipalId
+    displayName: 'Get review identity principal ID'
+    inputs:
+      azureSubscription: ${{ format('nhsuk-cms-{0}', parameters.environment) }}
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+        ID_SUFFIX="$(reviewPrefixId)"
+        REGION="uks"
+        ID_RG="nhsuk-cms-app-rg-${ID_SUFFIX}-${REGION}"
+        echo "Fetching managed identity nhsuk-cms-id-${ID_SUFFIX} from ${ID_RG}"
+        PRINCIPAL_ID=$(az identity show --name "nhsuk-cms-id-${ID_SUFFIX}" --resource-group "${ID_RG}" --query principalId -o tsv)
+        echo "##vso[task.setvariable variable=PRINCIPAL_ID;isOutput=true]${PRINCIPAL_ID}"
+  - task: AzureCLI@2
+    name: SetReviewAcrVariable
+    displayName: 'Grant AcrPush and AcrPull to review identity'
+    inputs:
+      azureSubscription: ${{ format('nhsuk-cms-{0}', replace(parameters.environment, 'feat', 'int')) }}
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        ACR_ENV="${{ replace(parameters.environment, 'feat', 'int') }}"
+        REGION="uks"
+        ACR_NAME="nhsukcmsappacr${ACR_ENV}${REGION}"
+        ACR_RG="nhsuk-cms-app-rg-${ACR_ENV}-${REGION}"
+        echo "Resolving ACR ${ACR_NAME} in ${ACR_RG}"
+        ACR_ID=$(az acr show --name "${ACR_NAME}" --resource-group "${ACR_RG}" --query id -o tsv)
+
+        PRINCIPAL_ID="$(GetPrincipalId.PRINCIPAL_ID)"
+        
+        function ensure_role_assignment() {
+          local ROLE=$1
+          local ATTEMPTS=0
+          local MAX_ATTEMPTS=12
+          local DELAY=10
+
+          echo "Creating ${ROLE} role assignment"
+          az role assignment create --assignee-object-id "${PRINCIPAL_ID}" --assignee-principal-type ServicePrincipal --role "${ROLE}" --scope "${ACR_ID}" --only-show-errors
+
+          echo "Confirming ${ROLE} role assignment"
+          while ! az role assignment list --assignee-object-id "${PRINCIPAL_ID}" --role "${ROLE}" --scope "${ACR_ID}" --query "[0]" -o tsv | grep -q .; do
+            if [ $ATTEMPTS -eq $MAX_ATTEMPTS ]; then
+              echo "Error: Timed out waiting for ${ROLE} role assignment to propagate."
+              exit 1
+            fi
+            echo "Waiting for ${ROLE} role assignment to propagate... (attempt ${ATTEMPTS}/${MAX_ATTEMPTS})"
+            sleep $DELAY
+            ATTEMPTS=$((ATTEMPTS+1))
+          done
+          echo "${ROLE} role assignment confirmed."
+        }
+
+        ensure_role_assignment "AcrPush"
+        ensure_role_assignment "AcrPull"
+        
+        echo "##vso[task.setvariable variable=REVIEW_ACR_RESOURCE_ID;isOutput=true]${ACR_ID}"

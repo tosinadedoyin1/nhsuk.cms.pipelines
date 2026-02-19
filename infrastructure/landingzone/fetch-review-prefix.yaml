@@ -1,0 +1,58 @@
+parameters:
+  - name: environment
+    type: string
+  - name: reviewPrefixId
+    type: string
+    default: ''
+
+jobs:
+- job: GetReviewId
+  displayName: 'Get ReviewId'
+  
+  variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{lower(parameters.environment)}}.yaml"
+
+  steps:
+  - task: AzureCLI@2
+    name: get
+    displayName: "Get stale reviewPrefixIds"
+    inputs:
+      azureSubscription: ${{ variables.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+
+        set -eo pipefail
+        CUTOFF=$(date -d "-5 days" +%s)
+
+        echo "Cut-off : $CUTOFF"
+
+        # Build array of prefixes
+        declare -A SEEN
+        PREFIXES=()
+
+        echo "Scanning RGs tagged review_env=Yes ..."
+        
+        az group list --tag review_env=Yes \
+          --subscription ${{ variables.subscriptionId }} \
+          --query "[].{name:name,prefix:tags.review_prefix_id,created:tags.created_date}" -o tsv |
+        while read RG PREFIX CREATED; do
+          [[ -z "$PREFIX" || -z "$CREATED" ]] && continue
+          TS=$(date -d "$CREATED" +%s || echo 0)
+          if (( TS < CUTOFF )); then
+            SEEN["$PREFIX"]=1
+          fi
+        done
+
+        # Manual override from pipeline parameter
+        if [[ -n "${{ parameters.reviewPrefixId }}" ]]; then
+          IFS=',' read -ra EXTRA <<< "${{ parameters.reviewPrefixId }}"
+          for p in "${EXTRA[@]}"; do SEEN["${p// /}"]=1; done
+        fi
+
+        # # remove dups
+        PREFIXES=("${!SEEN[@]}")
+        UNIQUE=$(printf "%s\n" "${PREFIXES[@]}" | sort -u | paste -sd, -)
+        echo "prefixList => $UNIQUE"
+
+        echo "##vso[task.setvariable variable=prefixList;isOutput=true]$UNIQUE"

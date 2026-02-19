@@ -1,0 +1,77 @@
+steps:
+  - task: AzureKeyVault@2
+    displayName: "Azure Key Vault: ${{parameters.VaultId}}"
+    inputs:
+      azureSubscription: ${{parameters.azureSubscription}}
+      KeyVaultName: ${{parameters.VaultId}}
+      SecretsFilter: DBPass, DBHost, DBUser
+
+  - script: |
+      echo "DBName parameter is: '${{ parameters.DBName }}'"
+      echo "##vso[task.setvariable variable=UnsantisedDBName]${{ parameters.DBName }}"
+      echo "Sanitising DBName to replace '-' with '_'"
+      DBName=$(echo "${{ parameters.DBName }}" | sed 's/-/_/g')
+      echo "##vso[task.setvariable variable=DBName]$DBName"
+    displayName: "Debug: DBName parameter"
+
+  - task: DownloadPipelineArtifact@2
+    inputs:
+      artifact: "db.dump"
+      path: $(Build.SourcesDirectory)
+
+  - task: AzureCLI@2
+    displayName: "End connections to target database"
+    inputs:
+      azureSubscription: ${{parameters.azureSubscription}}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -e
+        echo "Terminating connections to: $(DBName)"
+        docker run \
+        -e PGHOST="$(DBHost)" \
+        -e PGPASSWORD="$(DBPass)" \
+        -e PGUSER="$(DBUser)" \
+        -v $(pwd)/db-dump.dump:/db.dump \
+        postgres:11 \
+        bash -c 'psql -d "$(DBName)" -c "SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity WHERE pg_stat_activity.datname = '\''${{parameters.DBName}}'\'' AND pid <> pg_backend_pid();" || echo "Database does not exist, skipping terminate connections."'
+
+  - task: AzureCLI@2
+    displayName: "Delete and recreate target database"
+    inputs:
+      azureSubscription: ${{parameters.azureSubscription}}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -e
+        echo "Deleting and recreating database: $(DBName)"
+
+        # Delete the Database
+        az postgres flexible-server db delete \
+          --database-name "$(DBName)" \
+          --resource-group "${{ parameters.ResourceGroup }}" \
+          --server-name "${{ parameters.Server }}" \
+          --yes || echo "Database may not exist, skipping delete."
+
+        # Recreate the database
+        az postgres flexible-server db create \
+          --database-name "$(DBName)" \
+          --resource-group "${{ parameters.ResourceGroup }}" \
+          --server-name "${{ parameters.Server }}"
+
+  - task: AzureCLI@2
+    displayName: "Copy to target database"
+    inputs:
+      azureSubscription: ${{parameters.azureSubscription}}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -e
+        echo "Restoring database dump to database: $(DBName)"
+        docker run \
+        -e PGHOST="$(DBHost)" \
+        -e PGPASSWORD="$(DBPass)" \
+        -e PGUSER="$(DBUser)" \
+        -v $(pwd)/db-dump.dump:/db.dump \
+        postgres:11 \
+        pg_restore --no-acl -d "$(DBName)" db.dump

@@ -1,0 +1,16 @@
+parameters: []
+
+steps:
+- bash: |
+    # Derive short SHA for untagged builds and capture git tag for releases
+    short_hash="$(git rev-parse --short=8 HEAD)"
+    echo "##vso[task.setvariable variable=DockerTagSHA;isOutput=true]$short_hash" 
+    if [[ "$(Build.SourceBranch)" == refs/tags/* ]]; then
+      echo "##vso[task.setvariable variable=ReleaseTag;isOutput=true]$(Build.SourceBranchName)"
+      echo "##vso[task.setvariable variable=DockerTag;isOutput=True]$(Build.SourceBranchName)"
+    else
+      echo "##vso[task.setvariable variable=ReleaseTag;isOutput=true]"
+      echo "##vso[task.setvariable variable=DockerTag;isOutput=True]$short_hash"
+    fi
+  name: setTags
+  displayName: "Prepare image tags (SHA, optional ReleaseTag)"

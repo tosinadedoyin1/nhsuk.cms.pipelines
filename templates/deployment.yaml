@@ -1,0 +1,57 @@
+steps:
+
+# Since this is a deployment stage, we need to checkout the code. Non-deployment stages do this by default
+- checkout: self
+
+# Fetch all secrets from azure keyVault
+- task: AzureCLI@2
+  displayName: 'Get secrets from keyvault'
+  inputs:
+    azureSubscription: ${{parameters.azureSubscription}}
+    scriptType: bash
+    scriptLocation: inlineScript
+    workingDirectory: '$(Build.SourcesDirectory)'
+    inlineScript: |
+      ./scripts/ci/keyvault-to-helm-values.sh ${{parameters.keyVaultName}} > helm/extra-values.yaml
+  enabled: true
+
+# Assign values to values.yaml file for helm deployment.
+- bash: |
+    echo "image: \"nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:${{parameters.dockerTag}}\"" >> helm/extra-values.yaml
+    echo "appVersion: \"${{parameters.dockerTag}}\"" >> helm/extra-values.yaml
+
+    if [[ -n "${{parameters.host}}" ]]; then
+      echo -e "hosts:\n  - \"${{parameters.host}}\"" >> helm/extra-values.yaml
+    fi
+  displayName: 'Configure Helm Chart Variables'
+  enabled: true
+
+# Deploy the changes to the namespace cluster
+- task: HelmDeploy@0
+  displayName: 'helm deploy'
+  inputs:
+    connectionType: 'Kubernetes Service Connection'
+    kubernetesServiceConnection: ${{parameters.kubernetesServiceConnection}}
+    namespace: '${{ parameters.namespace }}'
+    releaseName: 'nhsuk-cms-${{parameters.environment}}'
+    command: upgrade
+    chartType: FilePath
+    chartPath: helm
+    chartName: 'nhsuk-cms-${{parameters.environment}}'
+    arguments: --create-namespace  -f helm/values.yaml  -f helm/environments/${{parameters.environment}}.yaml -f helm/extra-values.yaml --wait  --timeout 30m
+    ${{ if parameters.overrideValues }}:
+      overrideValues: ${{ parameters.overrideValues }}
+  enabled: true
+
+# Add labels to the deployed namespace
+- task: Kubernetes@1
+  displayName: 'Kubectl Label'
+  inputs:
+    connectionType: 'Kubernetes Service Connection'
+    kubernetesServiceEndpoint: ${{parameters.kubernetesServiceEndPoint}}
+    namespace: '${{ parameters.namespace }}'
+    command: 'label'
+    arguments: 'namespaces ${{ parameters.namespace }} --overwrite owner=nhsuk-cms costcode=nhs-website type=ns env=${{parameters.environment}}'
+    secretType: 'dockerRegistry'
+    containerRegistryType: 'Azure Container Registry'
+  enabled: true

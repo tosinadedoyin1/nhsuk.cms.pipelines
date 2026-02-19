@@ -1,0 +1,37 @@
+# pipeline to upload the sitemap to Azure Blob Storage
+# scheduled daily
+
+trigger:
+  batch: true
+
+schedules:
+- cron: "55 23 * * 1-5"
+  displayName: "Scheduled sitemap update: before midnight mon-fri"
+  branches:
+    include:
+    - main
+  always: true
+  batch: true
+
+# runs in staging for now
+jobs:
+- job: updateSitemap
+  displayName: 'Update Sitemap'
+  steps:
+  - script: |
+      curl -o $(System.DefaultWorkingDirectory)/sitemap-content.xml $(SITEMAP_URL)
+    displayName: 'Download Sitemap'
+  - task: AzureCLI@2
+    condition: ne(variables['DRY_RUN'], 'true')
+    inputs:
+      azureSubscription: $(AZURE_SUBSCRIPTION)
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        az storage blob upload \
+          --account-name $(STORAGE_ACCOUNT_NAME) \
+          --container-name $(STORAGE_CONTAINER_NAME) \
+          --name domainroot/www.nhs.uk/sitemaps/sitemap-content.xml  \
+          --file $(System.DefaultWorkingDirectory)/sitemap-content.xml \
+          --overwrite
+    displayName: 'Upload Sitemap to Azure Blob Storage'

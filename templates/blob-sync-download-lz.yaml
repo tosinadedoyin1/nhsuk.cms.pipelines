@@ -1,0 +1,105 @@
+parameters:
+  - name: azureSubscriptionProd
+    type: string
+    default: "nhsuk-cms-prod-rg-connection"
+  - name: azureSubscriptionLzInt
+    type: string
+    default: nhsuk-cms-int
+  - name: prodStorageAccount
+    type: string
+    default: "nhsukcmsproduks"
+  - name: prodContainerName
+    type: string
+    default: "nhsuk-cms"
+  - name: lzIntStorageAccount
+    type: string
+    default: "nhsukcmsstintuks"
+  - name: lzIntContainerName
+    type: string
+    default: "nhsuk-cms-asset-sync"
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Generate SAS token for production container"
+    name: GenerateSASToken
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscriptionProd }}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -eu
+        
+        # Calculate expiry time (1 hour from now)
+        expiry=$(date -u -d "1 hour" '+%Y-%m-%dT%H:%MZ')
+        
+        echo "Generating SAS token for ${{ parameters.prodStorageAccount }}/${{ parameters.prodContainerName }}"
+        echo "Token will expire at: $expiry"
+        
+        # Generate SAS token with read and list permissions
+        sas_token=$(az storage container generate-sas \
+          --account-name ${{ parameters.prodStorageAccount }} \
+          --name ${{ parameters.prodContainerName }} \
+          --permissions rl \
+          --expiry $expiry \
+          --only-show-errors \
+          --output tsv)
+        
+        echo "SAS token generated successfully"
+        echo "##vso[task.setvariable variable=SASToken;isOutput=true;issecret=true]$sas_token"
+
+  - task: AzureCLI@2
+    displayName: "Create LZ integration container if not exists"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscriptionLzInt }}
+      scriptType: "bash"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+        set -eu
+        
+        echo "Checking if container ${{ parameters.lzIntContainerName }} exists in ${{ parameters.lzIntStorageAccount }}"
+        
+        # Check if container exists
+        container_exists=$(az storage container exists \
+          --account-name ${{ parameters.lzIntStorageAccount }} \
+          --name ${{ parameters.lzIntContainerName }} \
+          --only-show-errors \
+          --output tsv)
+        
+        if [ "$container_exists" = "False" ]; then
+          echo "Container does not exist. Creating container ${{ parameters.lzIntContainerName }}..."
+          az storage container create \
+            --account-name ${{ parameters.lzIntStorageAccount }} \
+            --name ${{ parameters.lzIntContainerName }} \
+            --only-show-errors
+          echo "Container created successfully"
+        else
+          echo "Container ${{ parameters.lzIntContainerName }} already exists"
+        fi
+        
+        sas_token="$(GenerateSASToken.SASToken)"
+        
+        echo "Starting blob sync from ${{ parameters.prodStorageAccount }}/${{ parameters.prodContainerName }} to ${{ parameters.lzIntStorageAccount }}/${{ parameters.lzIntContainerName }}"
+        
+        # Use azcopy to sync the containers
+        # azcopy is faster and more efficient for bulk operations
+        source_url="https://${{ parameters.prodStorageAccount }}.blob.core.windows.net/${{ parameters.prodContainerName }}?$sas_token"
+        
+        # Generate SAS token for destination container (with write permissions)
+        dest_expiry=$(date -u -d "1 hour" '+%Y-%m-%dT%H:%MZ')
+        dest_sas=$(az storage container generate-sas \
+          --account-name ${{ parameters.lzIntStorageAccount }} \
+          --name ${{ parameters.lzIntContainerName }} \
+          --permissions rwl \
+          --expiry $dest_expiry \
+          --only-show-errors \
+          --output tsv)
+        
+        dest_url="https://${{ parameters.lzIntStorageAccount }}.blob.core.windows.net/${{ parameters.lzIntContainerName }}?$dest_sas"
+        
+        # Sync using azcopy with SAS tokens for both source and destination
+        echo "Using azcopy to sync containers..."
+        azcopy sync "$source_url" "$dest_url" \
+          --recursive=true \
+          --delete-destination=false
+        
+        echo "Blob sync completed successfully"

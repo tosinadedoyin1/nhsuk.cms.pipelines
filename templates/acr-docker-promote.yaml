@@ -1,0 +1,89 @@
+# ACR Image Promotion Template Using az acr login
+# Promotes a single image between ACRs using Docker pull/tag/push operations
+# Uses Azure CLI to authenticate, avoiding need for Docker Registry service connections
+
+parameters:
+  - name: sourceAzureSubscription
+    type: string
+    displayName: 'Source Azure subscription service connection'
+  - name: targetAzureSubscription
+    type: string
+    displayName: 'Target Azure subscription service connection'
+  - name: sourceAcrName
+    type: string
+    displayName: 'Source ACR name (e.g., nhsukcmsappacrintuks)'
+  - name: targetAcrName
+    type: string
+    displayName: 'Target ACR name (e.g., nhsukcmsappacrstaguks)'
+  - name: repository
+    type: string
+    displayName: 'Image repository (e.g., nhsuk/nhsuk-cms)'
+  - name: sourceTag
+    type: string
+    displayName: 'Source image tag'
+  - name: targetTag
+    type: string
+    displayName: 'Target image tag'
+
+steps:
+  # Login to source ACR and pull image
+  - task: AzureCLI@2
+    displayName: 'Pull ${{ parameters.repository }}:${{ parameters.sourceTag }} from ${{ parameters.sourceAcrName }}'
+    inputs:
+      azureSubscription: '${{ parameters.sourceAzureSubscription }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        
+        SOURCE_ACR="${{ parameters.sourceAcrName }}"
+        REPO="${{ parameters.repository }}"
+        SOURCE_TAG="${{ parameters.sourceTag }}"
+        SOURCE_IMAGE="${SOURCE_ACR}.azurecr.io/${REPO}:${SOURCE_TAG}"
+        
+        echo "##[section]Authenticating to source ACR: ${SOURCE_ACR}"
+        az acr login --name "${SOURCE_ACR}"
+        
+        echo "##[section]Pulling image: ${SOURCE_IMAGE}"
+        docker pull "${SOURCE_IMAGE}"
+
+  # Tag image for target ACR
+  - script: |
+      set -euo pipefail
+      SOURCE_IMAGE="${{ parameters.sourceAcrName }}.azurecr.io/${{ parameters.repository }}:${{ parameters.sourceTag }}"
+      TARGET_IMAGE="${{ parameters.targetAcrName }}.azurecr.io/${{ parameters.repository }}:${{ parameters.targetTag }}"
+      echo "##[section]Tagging image"
+      echo "Source: ${SOURCE_IMAGE}"
+      echo "Target: ${TARGET_IMAGE}"
+      docker tag "${SOURCE_IMAGE}" "${TARGET_IMAGE}"
+    displayName: 'Tag ${{ parameters.repository }} for target ACR'
+
+  # Login to target ACR and push image
+  - task: AzureCLI@2
+    displayName: 'Push ${{ parameters.repository }}:${{ parameters.targetTag }} to ${{ parameters.targetAcrName }}'
+    inputs:
+      azureSubscription: '${{ parameters.targetAzureSubscription }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        
+        TARGET_ACR="${{ parameters.targetAcrName }}"
+        REPO="${{ parameters.repository }}"
+        TARGET_TAG="${{ parameters.targetTag }}"
+        TARGET_IMAGE="${TARGET_ACR}.azurecr.io/${REPO}:${TARGET_TAG}"
+        
+        echo "##[section]Authenticating to target ACR: ${TARGET_ACR}"
+        az acr login --name "${TARGET_ACR}"
+        
+        echo "##[section]Pushing image: ${TARGET_IMAGE}"
+        docker push "${TARGET_IMAGE}"
+
+  # Summary
+  - script: |
+      echo "##[section]Image promotion completed successfully"
+      echo "Source: ${{ parameters.sourceAcrName }}.azurecr.io"
+      echo "Target: ${{ parameters.targetAcrName }}.azurecr.io"
+      echo "Image promoted:"
+      echo "  - ${{ parameters.repository }}: ${{ parameters.sourceTag }} -> ${{ parameters.targetTag }}"
+    displayName: 'Promotion Summary'

@@ -1,0 +1,41 @@
+parameters:
+- name: host
+  displayName: 'Host'
+  type: string
+  default: 'nhswebsite-dev.nhs.uk'
+
+# This pipeline won't trigger on regular build
+trigger: none
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+  
+jobs:
+- job: jmeter
+  pool:
+    vmImage: ubuntu-latest
+  displayName: Run JMeter tests
+  steps:
+  - task: AzureCLI@2
+    displayName: Azure CLI
+    inputs:
+      azureSubscription: 'nhsuk-cms-dev-rg-connection'
+      scriptType: bash
+      scriptLocation: scriptPath
+      scriptPath: './scripts/ci/capacity-test-setup.sh'
+  - task: Bash@3
+    displayName: Execute JMeter testsls
+    inputs:
+      targetType: filePath
+      filePath: './scripts/ci/capacity-test.sh'
+      arguments: '$PWD capacity-test.jmx ${{ parameters.host }}'
+      workingDirectory: jmeter
+  - task: PublishPipelineArtifact@1
+    displayName: Publish JMeter Report
+    inputs:
+      targetPath: jmeter/report
+      artifact: jmeter-capacity

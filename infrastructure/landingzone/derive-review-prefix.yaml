@@ -1,0 +1,52 @@
+# Derive a valid reviewPrefixId
+
+#  Manual run → user enters ${{ parameters.reviewIdParam }}
+#  PR build    → $(System.PullRequest.PullRequestId)
+#   – convert to lowercase if any capital letters
+#   – any hyphens/underscores are removed
+#   – final string must be 1‑4 characters long
+#   – fails if > 4 characters
+
+parameters:
+  - name: reviewId
+    type: string
+    default: ''
+
+jobs:
+- job: SetReviewId
+  displayName: 'Set ReviewId'
+  steps:
+  - bash: |
+
+      echo "Build.Reason = $(Build.Reason)"
+
+      if [ "$(Build.Reason)" = "Manual" ]; then
+        INPUT='${{ parameters.reviewId }}'
+        echo "Manual input = $INPUT"
+
+      else
+        INPUT='$(System.PullRequest.PullRequestId)'
+        echo "PR number = $INPUT"
+      fi
+
+      # convert into lowercase drop non alphanumerics
+      REVIEW_ID=$(echo "$INPUT" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')
+
+      echo "Normalised REVIEW_ID : '$REVIEW_ID'"
+
+      if [ -z "$REVIEW_ID" ]; then
+        echo "##vso[task.logissue type=error]reviewPrefixId cannot be empty after removing special characters."
+        exit 1
+      fi
+
+      if [ ${#REVIEW_ID} -gt 4 ]; then
+        echo "##vso[task.logissue type=error]reviewPrefixId '$REVIEW_ID' is ${#REVIEW_ID} characters long; "
+        echo "it must be ≤ 4 char long without any special characters."
+        exit 1
+      fi
+
+      echo "reviewPrefixId = $REVIEW_ID"
+      echo "##vso[task.setvariable variable=reviewPrefixId;isOutput=true]$REVIEW_ID"
+
+    name: setVar
+    displayName: 'Set reviewPrefixId'

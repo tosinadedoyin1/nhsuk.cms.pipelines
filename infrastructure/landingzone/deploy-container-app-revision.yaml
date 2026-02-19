@@ -1,0 +1,95 @@
+parameters:
+  - name: acrEnvironment
+    type: string
+  - name: baseEnv
+    type: string
+  - name: env
+    type: string
+  - name: dockertag
+    type: string
+  - name: region
+    type: string
+    default: uks
+  - name: dryrun
+    type: string
+    default: 'False'
+
+steps:
+  - task: AzureCLI@2
+    condition: ne('${{ parameters.dryrun }}', 'True')
+    displayName: Deploy Wagtail Container App Revision
+    inputs:
+      azureSubscription: nhsuk-cms-${{ parameters.baseEnv }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "Deploying haproxy and wagtail Container App Revisions"
+        echo "docker tag: ${{ parameters.dockertag }}"
+        az containerapp update \
+          --name nhsuk-cms-ca-haproxy-${{ parameters.env }}-${{ parameters.region }} \
+          --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+          --image nhsukcmsappacr${{ parameters.acrEnvironment }}${{ parameters.region }}.azurecr.io/nhsuk/haproxy-front-door:${{ parameters.dockertag }} \
+          --set-env-vars APP_VERSION=${{ parameters.dockertag }}
+        az containerapp update \
+          --name nhsuk-cms-ca-wagtail-${{ parameters.env }}-${{ parameters.region }} \
+          --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+          --image nhsukcmsappacr${{ parameters.acrEnvironment }}${{ parameters.region }}.azurecr.io/nhsuk/nhsuk-cms:${{ parameters.dockertag }} \
+          --set-env-vars APP_VERSION=${{ parameters.dockertag }}
+
+  - task: AzureCLI@2
+    condition: ne('${{ parameters.dryrun }}', 'True')
+    displayName: Update and run init container app job, update publish job
+    inputs:
+      azureSubscription: nhsuk-cms-${{ parameters.baseEnv }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -e
+        export RESOURCE_GROUP_NAME="${ORG}-${APP}-rg-${ENV}-${REGION}"
+
+        echo "Updating init job..."
+        az containerapp job update \
+          --name nhsuk-cms-ca-init-${{ parameters.env }}-${{ parameters.region }} \
+          --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+          --image nhsukcmsappacr${{ parameters.acrEnvironment }}${{ parameters.region }}.azurecr.io/nhsuk/nhsuk-cms:${{ parameters.dockertag }}
+
+        echo "Updating publish job..."
+        az containerapp job update \
+          --name nhsuk-cms-ca-publish-${{ parameters.env }}-${{ parameters.region }} \
+          --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+          --image nhsukcmsappacr${{ parameters.acrEnvironment }}${{ parameters.region }}.azurecr.io/nhsuk/nhsuk-cms:${{ parameters.dockertag }}
+
+        echo "Starting init job..."
+        export JOB_EXECUTION_NAME=$(az containerapp job start \
+          --name nhsuk-cms-ca-init-${{ parameters.env }}-${{ parameters.region }} \
+          --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+          --query 'name' \
+          --output tsv)
+
+        echo "$JOB_EXECUTION_NAME has started"
+
+        echo "Waiting for job to complete..."
+        loop_counter=0
+        while true; do
+          sleep 10
+          loop_counter=$((loop_counter + 1))
+          if (( loop_counter % 6 == 0 )); then
+            echo "waiting..."
+          fi
+          job_status=$(az containerapp job execution show \
+            --name nhsuk-cms-ca-init-${{ parameters.env }}-${{ parameters.region }} \
+            --resource-group nhsuk-cms-app-rg-${{ parameters.env }}-${{ parameters.region }} \
+            --query 'properties.status' \
+            --output tsv \
+            --job-execution-name $JOB_EXECUTION_NAME)
+
+          if [ "$job_status" == "Succeeded" ]; then
+            echo "Job completed successfully"
+            exit 0
+          elif [ "$job_status" == "Failed" ]; then
+            echo "Job failed"
+            exit 1
+          else
+            echo "Job is ${job_status}"
+          fi
+        done

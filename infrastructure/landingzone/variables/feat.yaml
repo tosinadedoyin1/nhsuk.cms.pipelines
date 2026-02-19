@@ -1,0 +1,13 @@
+variables:
+  environmentName: "Feature"
+  environmentShortName: "feat"
+  serviceConnection: "nhsuk-cms-feat"
+  subscriptionId: "3308411d-c160-44da-8247-e898ac16e11b"
+  azureRegion: "UKSouth"
+  azureRegionShortCode: "uks"
+
+  # Platform (shared) resources provisioned by subscription vending
+  platformResourceGroupName: "nhsuk-cms-platform-rg-${{lower(variables.environmentShortName)}}-${{lower(variables.azureRegionShortCode)}}"
+  platformStorageAccountName: "cmstfst${{lower(variables.environmentShortName)}}${{lower(variables.azureRegionShortCode)}}"
+  platformTfContainerName: "tfstate"
+  platformTfStateFileKey: "terraform.tfstate"

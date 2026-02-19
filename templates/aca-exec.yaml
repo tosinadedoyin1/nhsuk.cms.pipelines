@@ -1,0 +1,91 @@
+# Execute a command inside a container of the specified Azure Container App and capture output to a file.
+# Usage example:
+# - template: azure-pipelines/templates/aca-exec.yaml
+#   parameters:
+#     environment: 'stag'
+#     command: >
+#        python manage.py list-urls
+#        --output-file /tmp/urls.txt --include-documents --include-images
+#        --page-host www.nhswebsite-staging.nhs.uk
+#        --document-host assets.nhswebsite-staging.nhs.uk/nhsuk-cms/documents
+#        --image-host assets.nhswebsite-staging.nhs.uk/nhsuk-cms/images
+#        && cat /tmp/urls.txt
+
+parameters:
+  - name: environment
+    type: string
+  - name: command
+    type: string
+  - name: outputFile
+    type: string
+    default: 'stdout.txt'
+  - name: region
+    type: string
+    default: 'uks'
+  - name: containerName
+    type: string
+    default: 'wagtail'
+  - name: appName
+    type: string
+    default: 'wagtail'
+  - name: azureSubscription
+    type: string
+    default: ''
+  - name: logOutput
+    type: boolean
+    default: true
+
+
+steps:
+- task: AzureCLI@2
+  env:
+    COMMAND_TO_RUN: ${{ parameters.command }}
+  inputs:
+    ${{ if ne(parameters.azureSubscription, '') }}:
+      azureSubscription: ${{ parameters.azureSubscription }}
+    ${{ if eq(parameters.azureSubscription, '') }}:
+      azureSubscription: 'nhsuk-cms-${{parameters.environment}}'
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      set -euo pipefail
+      az extension add --name containerapp --upgrade --only-show-errors
+      CONTAINER_APP_NAME="nhsuk-cms-ca-${{ parameters.appName }}-${{ parameters.environment }}-${{ parameters.region }}"
+      RESOURCE_GROUP="nhsuk-cms-app-rg-${{ parameters.environment }}-${{ parameters.region }}"
+      
+      # Prepend error handling to the user command
+      # We use the env var COMMAND_TO_RUN to safely handle quotes without shell injection issues
+      FULL_INNER_CMD="set -euo pipefail; $COMMAND_TO_RUN"
+      
+      # Encode command to base64 to avoid quoting issues during transport through az -> container
+      ENCODED_CMD=$(echo -n "$FULL_INNER_CMD" | base64 -w 0)
+      
+      # The command to execute inside the container: decode and run via bash
+      # We must escape the double quotes passed to az so they survive the shell parsing in 'script'
+      CONTAINER_EXEC_CMD="/bin/bash -lc \\\"echo '$ENCODED_CMD' | base64 -d | bash\\\""
+      
+      AZ_CMD="az containerapp exec --name \"$CONTAINER_APP_NAME\" --resource-group \"$RESOURCE_GROUP\" --container ${{ parameters.containerName }} --command \"$CONTAINER_EXEC_CMD\""
+      echo "Executing '$AZ_CMD'"
+
+      # Use script to allocate a PTY, avoiding "Inappropriate ioctl for device" error
+      # Capture exit code to allow logging before failure
+      # Redirect stderr to stdout to capture error messages in the output file
+      EXIT_CODE=0
+      script -q -e -c "$AZ_CMD" /dev/null > ${{ parameters.outputFile }} 2>&1 || EXIT_CODE=$?
+      echo "DEBUG: script execution finished with code $EXIT_CODE"
+
+      if [ "${{ parameters.logOutput }}" == "True" ] || [ "${{ parameters.logOutput }}" == "true" ]; then
+        echo "--- Output Start ---"
+        if [ -f "${{ parameters.outputFile }}" ]; then
+          cat ${{ parameters.outputFile }}
+        else
+          echo "Output file ${{ parameters.outputFile }} not found."
+        fi
+        echo "--- Output End ---"
+      fi
+
+      if [ $EXIT_CODE -ne 0 ]; then
+        echo "##[error]Command failed with exit code $EXIT_CODE"
+        exit $EXIT_CODE
+      fi
+  displayName: 'Exec in ${{ parameters.environment }}-${{ parameters.region }} ${{ parameters.containerName }}: ${{ parameters.command }}'

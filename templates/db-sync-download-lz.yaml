@@ -1,0 +1,149 @@
+parameters:
+  - name: azureSubscriptionProd
+    type: string
+  - name: vaultName
+    type: string
+  - name: sourceEnvironment
+    type: string
+  - name: isLandingZone
+    type: boolean
+    default: false
+
+steps:
+  # Fetch secrets from ACA/Landing Zone Key Vault
+
+  - bash: |
+      echo "Verifying parameters for db sync download..."
+      echo "Azure Subscription (Prod): ${{ parameters.azureSubscriptionProd }}"
+      echo "Vault Name: ${{ parameters.vaultName }}"
+      echo "Source Environment: ${{ parameters.sourceEnvironment }}"
+      echo "Destination Storage Account: nhsukcmsstintuks"
+      echo "Destination Container Name: nhsuk-cms-dbdump"
+      echo "Is Landing Zone: ${{ parameters.isLandingZone }}"
+    name: 'verifyParameters'
+    displayName: 'Verify parameters'
+
+  - ${{ if eq(parameters.isLandingZone, true) }}:
+    - task: AzureKeyVault@2
+      displayName: 'Azure Key Vault (LZ): ${{ parameters.vaultName }}'
+      inputs:
+        azureSubscription: ${{ parameters.azureSubscriptionProd }}
+        KeyVaultName: ${{ parameters.vaultName }}
+        SecretsFilter: DBSuperAdminPass, DBSuperAdminUsername, db-host, db-name
+
+    - bash: |
+        # Map LZ secret names to standard pipeline variables
+        # For secrets without hyphens, using Azure DevOps $(variable) syntax
+        # For environment variables, using bash $VARIABLE syntax
+        echo "##vso[task.setvariable variable=DBPass]$(DBSuperAdminPass)"
+        echo "##vso[task.setvariable variable=DBUser]cmsadmin"
+        echo "##vso[task.setvariable variable=DBHost]$DB_HOST"
+        echo "##vso[task.setvariable variable=DBName]$DB_NAME"
+        echo "##vso[task.setvariable variable=DBVersion]16"
+      displayName: 'Map LZ secrets to standard variables'
+      env:
+        DB_HOST: $(db-host)
+        DB_NAME: $(db-name)
+
+  # Fetch secrets from AKS/Legacy Key Vault
+  - ${{ if eq(parameters.isLandingZone, false) }}:
+    - task: AzureKeyVault@2
+      displayName: 'Azure Key Vault (Legacy): ${{ parameters.vaultName }}'
+      inputs:
+        azureSubscription: ${{ parameters.azureSubscriptionProd }}
+        KeyVaultName: ${{ parameters.vaultName }}
+        SecretsFilter: DBUser, DBPass, DBHost, DBName
+
+    - bash: |
+        # Map Legacy secret names to standard pipeline variables
+        echo "##vso[task.setvariable variable=DBUser]readonly"
+        echo "##vso[task.setvariable variable=DBPass]$(DBPass)"
+        echo "##vso[task.setvariable variable=DBHost]$(DBHost)"
+        echo "##vso[task.setvariable variable=DBName]$(DBName)"
+        echo "##vso[task.setvariable variable=DBVersion]11"
+      displayName: 'Map Legacy secrets to standard variables'
+
+  - bash: |
+      date=`date "+%d-%m-%Y_%H:%M:%S"`;
+      echo $date
+      echo "##vso[task.setvariable variable=Datestamp;isOutput=True]$date"
+      echo "Generated datestamp: $date"
+      echo "Database host: $(DBHost) name: $(DBName) user: $(DBUser)"
+    name: 'currentDatestamp'
+    displayName: 'Generate Timestamp'
+
+  - task: AzureCLI@2
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscriptionProd }}
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -x
+        set -e
+
+        echo "Creating database dump from ${{ parameters.sourceEnvironment }} production"
+
+        docker run \
+        -e PGHOST="$(DBHost)" \
+        -e PGPASSWORD="$(DBPass)" \
+        -e PGUSER="$(DBUser)" \
+        -e PGSSLMODE=require \
+        postgres:$(DBVersion) \
+        pg_dump -Fc --verbose "$(DBName)" > db-dump-$(currentDatestamp.Datestamp).dump
+    name: 'CreateDBCopy'
+    displayName: 'Create DB Copy from ${{ parameters.sourceEnvironment }} Production'
+
+  - task: AzureCLI@2
+    inputs:
+      azureSubscription: 'nhsuk-cms-int'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -x
+        set -e
+
+        echo "Checking if container nhsuk-cms-dbdump exists in nhsukcmsstintuks"
+        
+        # Check if container exists
+        container_exists=$(az storage container exists \
+          --account-name nhsukcmsstintuks \
+          --name nhsuk-cms-dbdump \
+          --only-show-errors \
+          --output tsv)
+        
+        if [ "$container_exists" = "False" ]; then
+          echo "Container does not exist. Creating container nhsuk-cms-dbdump..."
+          az storage container create \
+            --account-name nhsukcmsstintuks \
+            --name nhsuk-cms-dbdump \
+            --only-show-errors
+          echo "Container created successfully"
+        else
+          echo "Container nhsuk-cms-dbdump already exists"
+        fi
+
+        echo "Uploading database dump to destination storage container"
+
+        # Upload timestamped copy to destination storage account container
+        az storage blob upload \
+          --account-name nhsukcmsstintuks \
+          --container-name nhsuk-cms-dbdump \
+          --file db-dump-$(currentDatestamp.Datestamp).dump \
+          --name db-dump-$(currentDatestamp.Datestamp).dump \
+          --overwrite true \
+          --only-show-errors
+
+        echo "Timestamped database dump uploaded successfully"
+
+        # Copy to 'latest' blob (server-side copy - much faster than uploading twice)
+        az storage blob copy start \
+          --account-name nhsukcmsstintuks \
+          --destination-container nhsuk-cms-dbdump \
+          --destination-blob db-dump-latest.dump \
+          --source-account-name nhsukcmsstintuks \
+          --source-container nhsuk-cms-dbdump \
+          --source-blob db-dump-$(currentDatestamp.Datestamp).dump \
+          --only-show-errors
+
+        echo "'Latest' blob copy completed successfully"
+    name: 'UploadToDestStorage'

@@ -1,0 +1,57 @@
+
+name: destroy-review-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+  - name: environment
+    type: string
+    default: feat
+    values:
+      - feat
+      - int
+      - stag
+  - name: reviewPrefixId
+    displayName: 'Review env Prefix Id (e.g. 1234)'
+    type: string
+    default: ''
+  - name: requireManualApproval
+    displayName: 'Require manual approval'
+    type: boolean
+    default: true
+
+variables:
+  terraformVersion: '1.9.0'
+  infraPath: './infrastructure'
+
+resources:
+  repositories:
+  - repository: network-spoke
+    type: github
+    name: nhsuk/nhsuk.platform.terraform-modules.network-spoke
+    endpoint: nhsuk
+  - repository: wagtail-container-apps
+    type: github
+    name: nhsuk/dct.terraform-modules.wagtail-container-apps
+    endpoint: nhsuk
+  - repository: cms # identifier for this repo in this pipeline
+    type: github
+    name: nhsuk/nhsuk.cms # id of GitHub repo
+    endpoint: nhsuk  # name of service connection
+
+
+stages:
+- stage: Destroy
+  displayName: "Destroy each review env"
+  condition: ne('${{ parameters.reviewPrefixId }}','')
+  jobs: 
+    - template: landingzone/destroy.yaml
+      parameters:
+        environment: ${{ parameters.environment }}
+        terraformVersion: ${{ variables.terraformVersion }}
+        infraPath: ${{ variables.infraPath }}
+        reviewPrefixId: ${{ parameters.reviewPrefixId }}
+        requireManualApproval: ${{ parameters.requireManualApproval }}

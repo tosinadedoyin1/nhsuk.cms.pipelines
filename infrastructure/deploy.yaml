@@ -1,0 +1,124 @@
+parameters:
+- name: environment
+  type: string
+- name: region
+  type: string
+- name: terraformVersion
+  type: string
+- name: azureSubscription
+  type: string
+- name: infraPath
+  type: string
+  default: 'infrastructure'
+
+
+jobs:
+  - job: Plan
+    steps:
+    - checkout: self
+      workspaceRepo: true
+      fetchDepth: 1
+
+    # Checkout the network spoke module repository which the terraform depends on. 
+    # Checking it out, persisting credentials and adding it to .gitconfig enables 
+    # authentication when executing terraform commands.
+    - checkout: network-spoke
+      persistCredentials: true
+      fetchDepth: 1
+    - checkout: wagtail-container-apps
+      persistCredentials: true
+      fetchDepth: 1
+
+
+    - script: |
+        echo "[credential \"https://github.com\"]"
+        tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+        tail -n 2 $(Pipeline.Workspace)/s/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+      displayName: 'Combine git configurations'
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: '${{ parameters.terraformVersion }}'
+        
+    # Compute tags (provides setTags.DockerTagSHA, DockerTag and ReleaseTag)
+    - template: /azure-pipelines/templates/image-tags.yaml
+    
+    - task: AzureCLI@2
+      displayName: 'Generate plan'
+      inputs:
+        azureSubscription: '${{ parameters.azureSubscription }}'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        addSpnToEnvironment: true  # adds $servicePrincipalId, $servicePrincipalKey and $tenantId to the env vars
+        workingDirectory: '${{ parameters.infraPath }}'
+        inlineScript: |
+          ./scripts/plan.sh --env=${{ parameters.environment }} --region=${{ parameters.region }} --image='$(DockerTag)'
+    - publish: '$(System.DefaultWorkingDirectory)/infrastructure/plan.tfplan'
+      artifact: '$(System.JobAttempt)-terraform-plan-${{ parameters.environment }}'
+
+  - job: Validate
+    dependsOn: Plan
+    timeoutInMinutes: 4320 # job times out in 3 days
+    pool: server
+    steps:
+    - task: ManualValidation@0
+      inputs:
+        instructions: 'Please read and validate the terraform plan'
+        onTimeout: 'reject'
+
+  - job: Apply
+    dependsOn: Validate
+    steps:
+    - checkout: self
+      workspaceRepo: true
+      fetchDepth: 1
+
+    # Checkout the network spoke module repository which the terraform depends on. 
+    # Checking it out, persisting credentials and adding it to .gitconfig enables 
+    # authentication when executing terraform commands.
+    - checkout: network-spoke
+      persistCredentials: true
+      fetchDepth: 1
+    - checkout: wagtail-container-apps
+      persistCredentials: true
+      fetchDepth: 1
+
+    - script: |
+        echo "[credential \"https://github.com\"]"
+        tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+        tail -n 2 $(Pipeline.Workspace)/s/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+
+      displayName: 'Combine git configurations'
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: '${{ parameters.terraformVersion }}'
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        source: current
+        artifact: '$(System.JobAttempt)-terraform-plan-${{ parameters.environment }}'
+        patterns: '**/plan.tfplan'
+        path: $(System.DefaultWorkingDirectory)/infrastructure
+    - task: AzureCLI@2
+      displayName: 'Apply plan'
+      timeoutInMinutes: 90 # allow up to 90 minutes for long running terraform applies
+      inputs:
+        azureSubscription: '${{ parameters.azureSubscription }}'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        addSpnToEnvironment: true # adds $servicePrincipalId, $servicePrincipalKey and $tenantId to the env vars
+        workingDirectory: '${{ parameters.infraPath }}'
+        inlineScript: |
+
+          echo "Applying plan for ${{ parameters.environment }} in region ${{ parameters.region}}"
+            --env=${{ parameters.environment }} \
+            --region=${{ parameters.region }}
+
+          ./scripts/apply.sh \
+            --env=${{ parameters.environment }} \
+            --region=${{ parameters.region }}
+
+          echo "Plan successfully applied for ${{ parameters.environment }} in region ${{ parameters.region}}"
+

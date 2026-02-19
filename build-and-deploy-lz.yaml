@@ -1,0 +1,259 @@
+pool:
+  vmImage: 'ubuntu-latest'
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+trigger:
+  batch: false
+  branches:
+    include:
+    - main
+    - refs/tags/*
+  paths:
+    exclude:
+    - 'infrastructure/*'
+
+stages:
+
+# Generate image tags from git commit SHA and branch/tag
+- stage: ImageTags
+  displayName: 'Generate Image Tags'
+  jobs:
+  - job: SetTags
+    steps:
+    - template: templates/image-tags.yaml
+
+# Build and push docker images to integration Azure container registry.
+- stage: Build
+  displayName: 'Build Image'
+  dependsOn: ImageTags
+  jobs:
+  - job: DockerBuild
+    steps:
+    - template: templates/docker-build-lz.yaml
+      parameters:
+        environment: 'int'
+        acrEnvironment: 'int'
+        region: 'uks'
+# Run unit tests unless this is a tagged release build when they have already been run in the build pipeline
+- stage: Test
+  displayName: 'Test Stage'
+  dependsOn:
+  - Build
+  - ImageTags
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/tags/')))
+  variables:
+    # Make the DockerTag variable set in the ImageTags stage available to this stage.
+    DockerTag: $[ stageDependencies.ImageTags.SetTags.outputs['setTags.DockerTagSHA'] ]
+  jobs:
+  - job: Unit_Test
+    steps:
+    - template: templates/unit-test-lz.yaml
+
+# Integration container app deployment stage
+- stage: IntDeployment
+  displayName: 'Integration'
+  dependsOn:
+  - Test
+  - Build
+  - ImageTags
+  variables:
+    # Make the DockerTag variable set in the ImageTags stage available to this stage.
+    DockerTag: $[ stageDependencies.ImageTags.SetTags.outputs['setTags.DockerTagSHA'] ]
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  # Populate the Integration database from the latest Production backup
+  - job: PopulateDB
+    steps:
+    - template: templates/db-sync-upload-lz.yaml
+      parameters:
+        azureSubscription: 'nhsuk-cms-int'
+        DBName: 'nhsuk_cms'
+        env: 'int'
+        region: 'uks'
+        vaultName: 'nhsuk-cmsapp-kv-int-uks'
+  # Deploy
+  # - deployment: Deployment
+  - job: Deployment # NOTE: Temporarily converted from deployment job
+    dependsOn:
+    - PopulateDB
+    # environment: 'dev'
+    # strategy:
+    #   runOnce:
+    #     deploy:
+    steps:
+          - template: infrastructure/landingzone/deploy-container-app-revision.yaml
+            parameters:
+              acrEnvironment: 'int'
+              baseEnv: 'int'
+              env: 'int'
+              dockertag: $(DockerTag)
+              region: 'uks'
+              dryrun: 'False'
+
+# Run Functional Tests
+- stage: APITestDev
+  displayName: 'API Test Stage: INT'
+  dependsOn:
+
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: Api_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/API/pw-content-api-tests-deploy.yml
+      parameters:
+        envUrl: 'https://a.nhswebsite-integration.nhs.uk'
+        tag: ''
+        parallelProcess: '6'
+
+- stage: FrontEndUITestDev
+  displayName: 'Front-End UI Test Stage: INT (NHS)'
+  dependsOn:
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/NHS_UK_UI/pw-nhs-ui-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://a.nhswebsite-integration.nhs.uk'
+        tag: '@nhs_ui_regression'
+        parallelProcess: '6'
+
+- stage: WagtailAdminTestDev
+  displayName: 'Wagtail Admin Test Stage: INT'
+  dependsOn:
+  - IntDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/Wagtail_Admin/pw-wgt-admin-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://a.nhswebsite-integration.nhs.uk/cms'
+        tag: 'smoke_bundle'
+        parallelProcess: '6'
+
+# Staging deployment stage
+- stage: StagDeployment
+  displayName: 'Staging'
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  dependsOn:
+  - ImageTags
+  - Build
+  variables:
+    # Make the ReleaseTag variable set in the ImageTags stage available to this stage.
+    ReleaseTag: $[ stageDependencies.ImageTags.SetTags.outputs['setTags.ReleaseTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'stag'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/promote-and-deploy.yaml
+            parameters:
+              sourceAzureSubscription: 'nhsuk-cms-int'
+              targetAzureSubscription: 'nhsuk-cms-stag'
+              sourceAcrName: 'nhsukcmsappacrintuks'
+              targetAcrName: 'nhsukcmsappacrstaguks'
+              dockerTag: $(ReleaseTag)
+              acrEnvironment: 'stag'
+              baseEnv: 'stag'
+              env: 'stag'
+              region: 'uks'
+              dryrun: 'False'
+# Run Functional Tests
+- stage: APITestStage
+  displayName: 'API Test Stage: STAGE'
+  dependsOn:
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: Api_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/API/pw-content-api-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk'
+        tag: ''
+        parallelProcess: '6'
+
+- stage: FrontEndUITestStage
+  displayName: 'Front-End UI Test Stage: STAGE (NHS)'
+  dependsOn:
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/NHS_UK_UI/pw-nhs-ui-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk'
+        tag: '@nhs_ui_regression'
+        parallelProcess: '6'
+
+- stage: WagtailAdminTestStage
+  displayName: 'Wagtail Admin Test Stage: STAGE'
+  dependsOn:
+  - StagDeployment
+  condition: succeeded()
+  jobs:
+  - job: UI_Test
+    steps:
+    - template: /tests/functional/AcceptanceTests/Wagtail_Admin/pw-wgt-admin-acceptance-tests-deploy.yml
+      parameters:
+        envUrl: 'https://www.nhswebsite-staging.nhs.uk/cms'
+        tag: 'smoke_bundle'
+        parallelProcess: '6'
+
+# Copy DB from prod in case we need to do a rollback
+- stage: CopyFromProdDB
+  displayName: 'Copy from Production Database'
+  dependsOn:
+  - StagDeployment
+
+  jobs:
+    - job: DBCopy
+      steps:
+        - template: templates/db-sync-download-lz.yaml
+          parameters:
+            azureSubscriptionProd: 'nhsuk-cms-prod'
+            vaultName: 'nhsuk-cmsapp-kv-prod-uks'
+            sourceEnvironment: 'prod'
+            isLandingZone: true
+
+# Production deployment stage
+- stage: ProdDeploymentUkSouth
+  displayName: 'Production Uk South'
+  dependsOn:
+  - ImageTags
+  - Build
+  - CopyFromProdDB
+  variables:
+    # Make the ReleaseTag variable set in the ImageTags stage available to this stage.
+    ReleaseTag: $[ stageDependencies.ImageTags.SetTags.outputs['setTags.ReleaseTag'] ]
+  jobs:
+  - deployment: Deployment
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - template: templates/promote-and-deploy.yaml
+            parameters:
+              sourceAzureSubscription: 'nhsuk-cms-stag'
+              targetAzureSubscription: 'nhsuk-cms-prod'
+              sourceAcrName: 'nhsukcmsappacrstaguks'
+              targetAcrName: 'nhsukcmsappacrproduks'
+              dockerTag: $(ReleaseTag)
+              acrEnvironment: 'prod'
+              baseEnv: 'prod'
+              env: 'prod'
+              region: 'uks'
+              dryrun: 'False'

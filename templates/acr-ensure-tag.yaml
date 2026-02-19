@@ -1,0 +1,130 @@
+# ACR Ensure Tag Template Using Docker pull/push
+# Ensures a specific image tag exists in the target ACR
+# Tries to pull from a preferred source ACR first, falls back to public registry
+# Uses Azure CLI + Docker to avoid cross-subscription permission complexity
+
+parameters:
+  - name: azureSubscription
+    type: string
+    displayName: 'Target Azure subscription service connection'
+  - name: sourceAzureSubscription
+    type: string
+    default: ''
+    displayName: 'Source Azure subscription (optional, for pulling from another ACR)'
+  - name: targetAcrName
+    type: string
+    displayName: 'Target ACR name'
+  - name: repository
+    type: string
+    displayName: 'Image repository'
+  - name: tag
+    type: string
+    displayName: 'Image tag'
+  - name: preferSourceAcrName
+    type: string
+    default: ''
+    displayName: 'Preferred source ACR name (optional, e.g., nhsukcmsappacrintuks)'
+  - name: fallbackSourceRef
+    type: string
+    default: 'docker.io/library/redis:4.0.14-alpine'
+    displayName: 'Fallback source reference (public registry)'
+  - name: maxRetries
+    type: number
+    default: 3
+
+steps:
+- task: AzureCLI@2
+  displayName: 'Ensure ACR tag exists: ${{ parameters.targetAcrName }}/${{ parameters.repository }}:${{ parameters.tag }}'
+  inputs:
+    azureSubscription: '${{ parameters.azureSubscription }}'
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      set -euo pipefail
+
+      TARGET_ACR="${{ parameters.targetAcrName }}"
+      REPO="${{ parameters.repository }}"
+      TAG="${{ parameters.tag }}"
+      SRC_ACR="${{ parameters.preferSourceAcrName }}"
+      SRC_SUBSCRIPTION="${{ parameters.sourceAzureSubscription }}"
+      FALLBACK="${{ parameters.fallbackSourceRef }}"
+      MAX_RETRIES=${{ parameters.maxRetries }}
+
+      echo "##[section]Checking for ${REPO}:${TAG} in ${TARGET_ACR}"
+      
+      # Login to target ACR
+      az acr login --name "${TARGET_ACR}"
+      
+      # Check if tag already exists
+      if az acr repository show-tags --name "${TARGET_ACR}" --repository "${REPO}" --query "[?@=='${TAG}']" -o tsv 2>/dev/null | grep -q "^${TAG}$"; then
+        echo "✓ Tag already exists in target ACR."
+        exit 0
+      fi
+
+      echo "Tag not found in target ACR, will attempt to import..."
+
+      pull_and_push () {
+        local SOURCE_REF="$1"
+        echo "##[section]Pulling from: ${SOURCE_REF}"
+        
+        # Pull from source
+        if ! docker pull "${SOURCE_REF}"; then
+          echo "Failed to pull ${SOURCE_REF}"
+          return 1
+        fi
+        
+        # Tag for target ACR
+        TARGET_IMAGE="${TARGET_ACR}.azurecr.io/${REPO}:${TAG}"
+        echo "Tagging as: ${TARGET_IMAGE}"
+        docker tag "${SOURCE_REF}" "${TARGET_IMAGE}"
+        
+        # Push to target ACR
+        echo "Pushing to target ACR..."
+        if ! docker push "${TARGET_IMAGE}"; then
+          echo "Failed to push to ${TARGET_ACR}"
+          return 1
+        fi
+        
+        echo "✓ Successfully imported ${REPO}:${TAG}"
+        return 0
+      }
+
+      # Try preferred source ACR if provided
+      if [[ -n "${SRC_ACR}" ]]; then
+        SRC_REF="${SRC_ACR}.azurecr.io/${REPO}:${TAG}"
+        echo "##[section]Attempting import from preferred source ACR: ${SRC_ACR}"
+        
+        # Login to source ACR if we have subscription info
+        if [[ -n "${SRC_SUBSCRIPTION}" ]]; then
+          echo "Authenticating to source ACR using provided subscription..."
+          # Note: This assumes the source subscription has already been set up
+          # If cross-subscription auth is needed, it would require additional az login
+          az acr login --name "${SRC_ACR}" || echo "Warning: Could not authenticate to source ACR"
+        else
+          echo "No source subscription provided, attempting anonymous pull..."
+        fi
+        
+        for i in $(seq 1 ${MAX_RETRIES}); do
+          if pull_and_push "${SRC_REF}"; then
+            echo "✓ Imported from preferred source."
+            exit 0
+          fi
+          echo "Import attempt ${i}/${MAX_RETRIES} failed from preferred source; retrying in 5s..."
+          sleep 5
+        done
+        echo "⚠ Preferred source import failed after ${MAX_RETRIES} attempts, trying fallback..."
+      fi
+
+      # Fallback to public or explicit fallback reference
+      echo "##[section]Attempting import from fallback: ${FALLBACK}"
+      for i in $(seq 1 ${MAX_RETRIES}); do
+        if pull_and_push "${FALLBACK}"; then
+          echo "✓ Imported from fallback source."
+          exit 0
+        fi
+        echo "Import attempt ${i}/${MAX_RETRIES} failed from fallback; retrying in 5s..."
+        sleep 5
+      done
+
+      echo "##[error]ERROR: Unable to ensure ${REPO}:${TAG} in ${TARGET_ACR}"
+      exit 1

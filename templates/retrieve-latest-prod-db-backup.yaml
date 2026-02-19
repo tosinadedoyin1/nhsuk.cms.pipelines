@@ -1,0 +1,67 @@
+# Retrieve the latest Production database backup and make it available as an artifact
+parameters:
+# KeyVault with access details for Production File Storage
+- name: prodReadVaultId
+  type: string
+  default: 'nhsuk-cms-kv-prodread'
+# Expected database backup file name prefix
+- name: backupFilePrefix
+  type: string
+  default: 'db-dump-'
+# Expected database backup file name suffix
+- name: backupFileSuffix
+  type: string
+  default: '.dump'
+# Required: The Azure subscription name
+- name: azureSubscription
+  type: string
+# Required: The Azure key vault name
+- name: keyVaultName
+  type: string
+
+
+steps:
+- task: AzureKeyVault@2
+  displayName: 'Azure Key Vault: ${{parameters.prodReadVaultId}}'
+  inputs:
+    azureSubscription: ${{parameters.azureSubscription}}
+    KeyVaultName: ${{parameters.prodReadVaultId}}
+    SecretsFilter: BlobStorageContainerNameDbDump, BlobStorageKeyDbDump, BlobStorageNameDbDump
+
+# Get the latest Production database backup and download it from File Storage
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: ${{parameters.azureSubscription}}
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      set -e
+
+      # Find the latest backup from azure blob storage
+      blob=$(az storage blob list \
+        --account-name $(BlobStorageNameDbDump) \
+        --account-key $(BlobStorageKeyDbDump) \
+        --container-name $(BlobStorageContainerNameDbDump) \
+        --query "max_by([? starts_with(@.name, '${{parameters.backupFilePrefix}}') && ends_with(@.name, '${{parameters.backupFileSuffix}}')], &properties.creationTime).name" \
+        --only-show-errors | tr -d '"')
+      
+      echo "Latest DB backup found: ${blob}"
+      
+      # Download the db copy from azure blob storage
+      az storage blob download \
+        --account-name $(BlobStorageNameDbDump) \
+        --account-key $(BlobStorageKeyDbDump) \
+        --container-name $(BlobStorageContainerNameDbDump) \
+        --name $blob \
+        --file $(Build.SourcesDirectory)/db-dump.dump \
+        --only-show-errors
+
+  name: 'BlobStorageDownload'
+  displayName: 'Download Blob Storage Latest DB Backup'
+
+# Make the backup file available to the pipeline
+- task: PublishPipelineArtifact@1
+  inputs:
+    targetPath: $(Build.SourcesDirectory)/db-dump.dump
+    artifactName: 'db.dump'
+

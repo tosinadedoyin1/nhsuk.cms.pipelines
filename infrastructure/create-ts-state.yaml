@@ -1,0 +1,31 @@
+# Only allow this pipeline to be run manually
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+- name: azureSubscription
+  displayName: Azure Subscription name (e.g nhsuk-cms-terraform-dev-rg-connection)
+  type: string
+- name: env
+  displayName: Environment (dev, stag, prod, etc.)
+  type: string
+- name: region
+  displayName: Region (uks, ukw, etc.)
+  type: string
+
+steps:
+
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: '${{ parameters.azureSubscription }}'
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    workingDirectory: './infrastructure'
+    inlineScript: |
+      set -e
+      ./scripts/create_terraform_state.sh \
+        --env=${{ parameters.env }} \
+        --region=${{ parameters.region }}
+  displayName: 'Create terraform state resources'

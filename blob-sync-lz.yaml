@@ -1,0 +1,156 @@
+pool:
+  vmImage: "ubuntu-latest"
+
+parameters:
+  - name: sourceEnvironment
+    displayName: 'Source Production Storage Account'
+    type: string
+    default: 'aks'
+    values:
+      - aks
+      - lz
+
+  - name: destinationSubscription
+    displayName: 'Destination Subscription'
+    type: string
+    default: 'int'
+    values:
+      - feat
+      - int
+      - stag
+      - prod
+
+  - name: destinationEnvironmentName
+    displayName: 'Destination Environment Name'
+    type: string
+    default: ''
+
+  - name: performDownload
+    displayName: 'Download Blobs from Production'
+    type: boolean
+    default: true
+
+  - name: performUpload
+    displayName: 'Upload Blobs to Destination'
+    type: boolean
+    default: true
+
+trigger: none
+
+resources:
+  repositories:
+    - repository: cms
+      type: github
+      name: nhsuk/nhsuk.cms
+      endpoint: nhsuk
+
+variables:
+  - name: performDownload
+    value: ${{ parameters.performDownload }}
+
+stages:
+  - stage: DownloadFromSource
+    displayName: "Download Blobs from Production to LZ Integration"
+    condition: eq('${{ parameters.performDownload }}', true)
+    jobs:
+      - job: SyncBlobs_AKS
+        displayName: 'Sync from AKS Production'
+        condition: eq('${{ parameters.sourceEnvironment }}', 'aks')
+        steps:
+          - template: templates/blob-sync-download-lz.yaml
+            parameters:
+              azureSubscriptionProd: 'nhsuk-cms-prod-rg-connection'
+              prodStorageAccount: 'nhsukcmsproduks'
+              prodContainerName: 'nhsuk-cms'
+              azureSubscriptionLzInt: 'nhsuk-cms-int'
+              lzIntStorageAccount: 'nhsukcmsstintuks'
+              lzIntContainerName: 'nhsuk-cms-asset-sync'
+      
+      - job: SyncBlobs_LZ
+        displayName: 'Sync from LZ Production'
+        condition: eq('${{ parameters.sourceEnvironment }}', 'lz')
+        steps:
+          - template: templates/blob-sync-download-lz.yaml
+            parameters:
+              azureSubscriptionProd: 'nhsuk-cms-prod'
+              prodStorageAccount: 'nhsukcmsstproduks'
+              prodContainerName: 'nhsuk-cms'
+              azureSubscriptionLzInt: 'nhsuk-cms-int'
+              lzIntStorageAccount: 'nhsukcmsstintuks'
+              lzIntContainerName: 'nhsuk-cms-asset-sync'
+
+  - stage: UploadToFeatureBlobs
+    displayName: "Upload Blobs to Feature Environment"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'feat'))
+    jobs:
+      - job: BlobUpload
+        steps:
+          - template: templates/blob-sync-upload-lz.yaml
+            parameters:
+              azureSubscription: "nhsuk-cms-feat"
+              env: ${{ coalesce(parameters.destinationEnvironmentName, 'feat') }}
+              storageAccount: "nhsukcmsst${{ coalesce(parameters.destinationEnvironmentName, 'feat') }}uks"
+              containerName: 'dev'
+
+  - stage: UploadToIntegrationBlobs
+    displayName: "Upload Blobs to Integration Environment"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'int'))
+    jobs:
+      - deployment: BlobUpload
+        environment: 'int'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/blob-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-int"
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'int') }}
+                    storageAccount: "nhsukcmsst${{ coalesce(parameters.destinationEnvironmentName, 'int') }}uks"
+                    containerName: 'dev'
+
+  - stage: UploadToStagingBlobs
+    displayName: "Upload Blobs to Staging Environment"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'stag'))
+    jobs:
+      - deployment: BlobUpload
+        environment: 'stag'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/blob-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-stag"
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'stag') }}
+                    storageAccount: "nhsukcmsst${{ coalesce(parameters.destinationEnvironmentName, 'stag') }}uks"
+                    containerName: 'nhsuk-cms'
+
+  - stage: UploadToProductionBlobs
+    displayName: "Upload Blobs to Production Environment"
+    ${{ if eq(parameters.performDownload, true) }}:
+      dependsOn:
+        - DownloadFromSource
+    condition: and(in(dependencies.DownloadFromSource.result, 'Succeeded', 'Skipped'), eq('${{ parameters.performUpload }}', true), eq('${{ parameters.destinationSubscription }}', 'prod'))
+    jobs:
+      - deployment: BlobUpload
+        environment: 'prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/blob-sync-upload-lz.yaml
+                  parameters:
+                    azureSubscription: "nhsuk-cms-prod"
+                    env: ${{ coalesce(parameters.destinationEnvironmentName, 'prod') }}
+                    storageAccount: "nhsukcmsst${{ coalesce(parameters.destinationEnvironmentName, 'prod') }}uks"
+                    containerName: 'nhsuk-cms'

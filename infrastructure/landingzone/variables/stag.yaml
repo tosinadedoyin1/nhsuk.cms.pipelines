@@ -1,0 +1,13 @@
+variables:
+  environmentName: "Staging"
+  environmentShortName: "stag"
+  serviceConnection: "nhsuk-cms-stag"
+  subscriptionId: "4582f4cd-5c66-477f-a90f-874c7aec2138"
+  azureRegion: "UKSouth"
+  azureRegionShortCode: "uks"
+
+  # Platform (shared) resources provisioned by subscription vending
+  platformResourceGroupName: "nhsuk-cms-platform-rg-${{lower(variables.environmentShortName)}}-${{lower(variables.azureRegionShortCode)}}"
+  platformStorageAccountName: "cmstfst${{lower(variables.environmentShortName)}}${{lower(variables.azureRegionShortCode)}}"
+  platformTfContainerName: "tfstate"
+  platformTfStateFileKey: "terraform.tfstate" 

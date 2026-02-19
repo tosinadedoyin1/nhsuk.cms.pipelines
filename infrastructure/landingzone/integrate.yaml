@@ -1,0 +1,152 @@
+parameters:
+  - name: environment
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: pythonVersion
+    type: string
+  - name: checkovVersion
+    type: string
+  - name: infraPath
+    type: string
+  - name: dependsOn
+    type: string
+    default: ''
+  - name: reviewPrefixId
+    type: string
+    default: ''
+  - name: reviewEnv
+    type: boolean
+    default: false
+
+jobs:
+  - job: Validation
+    displayName: 'Validation'
+
+    variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{lower(parameters.environment)}}.yaml"
+      
+      - ${{ if eq(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ format('terraform{0}.tfstate', parameters.reviewPrefixId) }}
+
+      - ${{ if ne(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ variables.platformTfStateFileKey }}
+
+    steps:
+      - checkout: self
+        workspaceRepo: true
+        fetchDepth: 1
+
+      # Checkout the network spoke module repository which the terraform depends on. 
+      # Checking it out, persisting credentials and adding it to .gitconfig enables 
+      # authentication when executing terraform commands.
+      - checkout: network-spoke
+        persistCredentials: true
+        fetchDepth: 1
+      - checkout: wagtail-container-apps
+        persistCredentials: true
+        fetchDepth: 1
+      - script: |
+          echo "[credential \"https://github.com\"]"
+          tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+          tail -n 2 $(Build.SourcesDirectory)/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+        displayName: 'Combine git configurations'
+
+      - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+        displayName: 'Install Terraform'
+        inputs:
+          terraformVersion: '${{ parameters.terraformVersion }}'
+
+      - task: AzureCLI@2  
+        displayName: 'State Container Configuration'
+        inputs:
+          azureSubscription: '${{ variables.serviceConnection }}'
+          scriptType: 'bash'
+          scriptLocation: 'inlineScript'
+          inlineScript: |
+            echo "Checking if tfstate container exists in storage account '${{ variables.platformStorageAccountName }}'"
+
+            set -euo pipefail
+
+            container_exists=$(az storage container exists \
+              --name "${{ variables.platformTfContainerName }}" \
+              --account-name "${{ variables.platformStorageAccountName }}" \
+              --auth-mode login \
+              --query exists -o tsv)
+
+            echo "Container exists: $container_exists"
+
+            if [ "$container_exists" = "false" ]; then
+              echo "Creating container '${{ variables.platformTfContainerName }}' in storage account '${{ variables.platformStorageAccountName }}'"
+              az storage container create \
+                --name "${{ variables.platformTfContainerName }}" \
+                --account-name "${{ variables.platformStorageAccountName }}" \
+                --auth-mode login
+              echo "Container '${{ variables.platformTfContainerName }}' created in storage account '${{ variables.platformStorageAccountName }}'"
+            else
+              echo "Container '${{ variables.platformTfContainerName }}' already exists in storage account '${{ variables.platformStorageAccountName }}'"
+            fi
+            
+            echo "Storage account configured successfully"
+
+      - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+        displayName: 'Initialise Terraform'
+        inputs:
+          command: 'init'
+          workingDirectory: '${{ parameters.infraPath }}'
+          backendServiceArm: '${{ variables.serviceConnection }}'
+          backendAzureRmResourceGroupName: '${{ variables.platformResourceGroupName }}'
+          backendAzureRmStorageAccountName: '${{ variables.platformStorageAccountName }}'
+          backendAzureRmContainerName: '${{ variables.platformTfContainerName }}'
+          backendAzureRmKey: '${{ variables.tfstateKey }}'
+        env:
+          ARM_USE_AZUREAD: 'true'
+            
+      - task: Bash@3
+        displayName: 'Run TFLint'
+        inputs:
+          targetType: 'inline'
+          workingDirectory: '${{ parameters.infraPath }}'
+          script: |
+            curl -sL https://github.com/terraform-linters/tflint/releases/download/v0.54.0/tflint_linux_amd64.zip -o tflint.zip
+            unzip tflint.zip -d /usr/local/bin
+            rm tflint.zip
+            tflint --format compact --disable-rule=terraform_unused_declarations
+
+      - task: Bash@3
+        displayName: 'Run Terraform Fmt'
+        inputs:
+          targetType: 'inline'
+          workingDirectory: '${{ parameters.infraPath }}'
+          script: |
+            terraform fmt -check -recursive -diff
+            
+      - task: UsePythonVersion@0
+        displayName: 'Install Python'
+        inputs:
+          versionSpec: '${{ parameters.pythonVersion }}'
+          addToPath: true
+
+      - task: Bash@3
+        displayName: 'Run Checkov'
+        inputs:
+          targetType: 'inline'
+          workingDirectory: '${{ parameters.infraPath }}'
+          script: |
+            python -m pip install --upgrade pip
+            # Changes per https://github.com/nhsuk/nhsuk.platform.pipeline-templates/pull/30/files
+            pip install "pycares==4.9"
+            pip install checkov
+            # pip install checkov=='${{ parameters.checkovVersion }}'
+            checkov --config-file checkov.yaml -d . -o cli
+
+      - task: Bash@3
+        displayName: 'Run TfSec'
+        inputs:
+          targetType: 'inline'
+          workingDirectory: '${{ parameters.infraPath }}'
+          script: |
+            curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+            tfsec . --config-file tfsec.yaml --soft-fail

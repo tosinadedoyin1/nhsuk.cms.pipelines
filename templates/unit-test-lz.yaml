@@ -1,0 +1,144 @@
+steps:
+  # Since this is a deployment stage, we need to checkout the code. Non-deployment stages do this by default
+  - checkout: self
+
+  # Login to ACR and pull the Docker image tag we are testing
+  # 
+  - task: AzureCLI@2
+    inputs:
+      azureSubscription: 'nhsuk-cms-int'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -e # Fail script if any commands fail
+        ACR="nhsukcmsappacrintuks"
+        az acr login --name "${ACR}"
+        echo "Running unit tests against Docker image tag: $(DockerTag)"
+        docker pull ${ACR}.azurecr.io/nhsuk/nhsuk-cms:$(DockerTag)
+        docker run --env-file unit-test.env ${ACR}.azurecr.io/nhsuk/nhsuk-cms:$(DockerTag) pip-audit \
+          --ignore-vuln PYSEC-2022-42969 \
+          --ignore-vuln GHSA-gw84-84pc-xp82 \
+          --ignore-vuln GHSA-rrqc-c2jx-6jgv \
+          --ignore-vuln GHSA-7xr5-9hcq-chf9 \
+          --ignore-vuln GHSA-48p4-8xcf-vxj5 \
+          --ignore-vuln GHSA-pq67-6m6q-mj2v \
+          --ignore-vuln GHSA-xg8h-j46f-w952 \
+          --ignore-vuln GHSA-xg8h-j46f-w952 \
+          --ignore-vuln GHSA-6w2r-r2m5-xq5w \
+          --ignore-vuln GHSA-4xh5-x5gv-qwph \
+          --ignore-vuln GHSA-wv4w-6qv2-qqfg \
+          --ignore-vuln GHSA-frmv-pr5f-9mcr \
+          --ignore-vuln GHSA-qw25-v68c-qjf3  \
+          --ignore-vuln CVE-2025-68146  \
+          --ignore-vuln CVE-2026-0994 \
+          --ignore-vuln CVE-2026-1703 \
+          --ignore-vuln CVE-2026-25517 \
+          --ignore-vuln CVE-2026-26007 \
+          --ignore-vuln CVE-2026-25990
+    displayName: Fetch Docker Image and Run Dependency Audit
+    enabled: true
+
+  # Run frontend linting
+  - script: |
+      set -e # Fail script if any commands fail
+      docker build --target frontend-assets -t frontend-linting .
+      docker run --rm --env-file unit-test.env frontend-linting npm run test
+    displayName: "Frontend Linting"
+    enabled: true
+
+  # Run Jest coverage
+  - script: |
+      set -e # Fail script if any commands fail
+      docker build --target frontend-assets -t frontend-coverage .
+      docker run --rm --volume $(System.DefaultWorkingDirectory)/frontend:/home/node/frontend --env-file unit-test.env frontend-coverage bash ./scripts/js-test.sh
+    displayName: "Frontend JS code coverage"
+    enabled: true
+
+  # Run CMS Test Coverage using pytest with docker compose
+  - script: |
+      set -e # Fail this script if any individual commands fail
+      export USER_ID=$(id -u)
+      export GROUP_ID=$(id -g)
+      docker compose -f docker-compose.test.yaml up --build --abort-on-container-exit
+      docker compose -f docker-compose.test.yaml down
+    displayName: "Run Coverage Test (docker compose)"
+    enabled: true
+
+  # Run the hosted OWASP dependency check on our root directory
+
+  - task: DownloadPipelineArtifact@2
+    displayName: Download OWASP artifact
+    inputs:
+      buildType: "specific"
+      project: "nhsuk.utilities"
+      definition: "[schedule]-owasp-dependency-check-update"
+      buildVersionToDownload: "latestFromBranch"
+      branchName: refs/heads/main
+      artifactName: "owasp"
+      targetPath: "$(Pipeline.Workspace)/owasp"
+      allowPartiallySucceededBuilds: true
+  - task: Bash@3
+    displayName: Run OWASP Dependency Check
+    condition: and(succeeded(),eq(variables['DisableOwaspDependencyCheck'],false))
+    inputs:
+      workingDirectory: $(Pipeline.Workspace)/owasp
+      filePath: $(Pipeline.Workspace)/owasp/run_owasp_scanner.sh
+      arguments: '--scan "$(System.DefaultWorkingDirectory)" --failOnCVSS "$(OWASP.Fail.Score)" --project "$(Build.Repository.Name)" --out "$(Agent.TempDirectory)/dependency-scan-results" --format HTML --format JUNIT --format JSON --disableOssIndex'
+  - task: PublishBuildArtifacts@1
+    condition: and(succeededOrFailed(),eq(variables['DisableOwaspDependencyCheck'],false))
+    displayName: "Publish OWASP dependency check results"
+    inputs:
+      PathtoPublish: "$(Agent.TempDirectory)/dependency-scan-results"
+      ArtifactName: "drop"
+      publishLocation: "Container"
+
+  - task: SonarCloudPrepare@3
+    inputs:
+      SonarCloud: "SonarCloud"
+      organization: "nhsdigital"
+      scannerMode: "CLI"
+      configMode: "file"
+      cliProjectName: "nhsuk-cms"
+      cliSources: "."
+      extraProperties: |
+        sonar.scanner.metadataFilePath=$(Agent.TempDirectory)/sonar/$(Build.BuildNumber)/test/report-task.txt
+      projectVersion: "2.0"
+
+    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'),eq(variables['Build.SourceBranchName'], 'main'), startsWith(variables['Build.SourceBranch'], 'refs/heads/review/')))
+    enabled: true
+
+  # Publish the test coverage report
+  - task: PublishCodeCoverageResults@2
+    inputs:
+      codeCoverageTool: Cobertura
+      summaryFileLocation: "$(System.DefaultWorkingDirectory)/**/**/coverage.xml"
+      reportDirectory: "$(System.DefaultWorkingDirectory)/**/htmlcov"
+    displayName: "Publish Test Report"
+    enabled: true
+
+  - script: |
+      sed -i 's#<source>/wagtail</source>#<source>./</source>#g' $(System.DefaultWorkingDirectory)/coverage.xml
+    displayName: "prepare coverage.xml for sonarcloud"
+    enabled: true
+
+  # Analysis and create coverage test report
+  - task: SonarCloudAnalyze@3
+    displayName: "Run SonarCloud Code Analysis"
+    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'),eq(variables['Build.SourceBranchName'], 'main'), startsWith(variables['Build.SourceBranch'], 'refs/heads/review/')))
+    enabled: true
+
+  # Publish coverage test result to sonarqube
+  - task: SonarCloudPublish@3
+    displayName: "Publish Quality Gate Result"
+    inputs:
+      pollingTimeoutSec: "300"
+    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'),eq(variables['Build.SourceBranchName'], 'main'),startsWith(variables['Build.SourceBranch'], 'refs/heads/review/')))
+    enabled: true
+
+  - task: sonarcloud-buildbreaker@2
+    displayName: "Break the build if the quality gate fails"
+    inputs:
+      SonarCloud: "SonarCloud"
+      organization: "nhsdigital"
+    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'),startsWith(variables['Build.SourceBranch'], 'refs/heads/review/')))
+    enabled: true

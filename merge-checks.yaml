@@ -1,0 +1,63 @@
+pool:
+  vmImage: 'ubuntu-latest'
+
+# This pipeline won't trigger on regular build
+trigger: none
+
+variables:
+  terraformVersion: '1.9.0'
+  checkovVersion: '3.2.306'
+  pythonVersion: '3.12.2'
+  infraPath: './infrastructure'
+
+resources:
+  repositories:
+    - repository: network-spoke
+      type: github
+      name: nhsuk/nhsuk.platform.terraform-modules.network-spoke
+      endpoint: nhsuk
+    - repository: wagtail-container-apps
+      type: github
+      name: nhsuk/dct.terraform-modules.wagtail-container-apps
+      endpoint: nhsuk
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+      
+
+stages:
+- stage: Validation
+  displayName: 'Validation'
+  jobs:
+  - template: infrastructure/landingzone/integrate.yaml
+    parameters:
+      environment: 'int'
+      terraformVersion: $(terraformVersion)
+      checkovVersion: $(checkovVersion)
+      pythonVersion: $(pythonVersion)
+      infraPath: $(infraPath)
+
+# Build and push docker image to Azure container registry.
+- stage: Build
+  displayName: 'Build Image'
+  dependsOn: Validation
+  jobs:
+  - job: DockerBuild
+    steps:
+    - template: templates/docker-build-lz.yaml
+      parameters:
+        environment: 'int'
+        acrEnvironment: 'int'
+        continueOnError: false
+# Run Unit tests
+- stage: Test
+  displayName: 'Test Stage'
+  dependsOn: Build
+  variables:
+    # Make the DockerTag variable set in the Build stage available to this stage.
+    DockerTag: $[ stageDependencies.Build.DockerBuild.outputs['setTags.DockerTag'] ]
+  jobs:
+  - job: Unit_Test
+    steps:
+    - template: templates/unit-test-lz.yaml

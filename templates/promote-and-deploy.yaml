@@ -1,0 +1,53 @@
+parameters:
+  - name: sourceAzureSubscription
+    type: string
+  - name: targetAzureSubscription
+    type: string
+  - name: sourceAcrName
+    type: string
+  - name: targetAcrName
+    type: string
+  - name: dockerTag
+    type: string
+  - name: acrEnvironment
+    type: string
+  - name: baseEnv
+    type: string
+  - name: env
+    type: string
+  - name: region
+    type: string
+    default: uks
+  - name: dryrun
+    type: string
+    default: 'False'
+
+steps:
+  - template: acr-docker-promote.yaml
+    parameters:
+      sourceAzureSubscription: ${{ parameters.sourceAzureSubscription }}
+      targetAzureSubscription: ${{ parameters.targetAzureSubscription }}
+      sourceAcrName: ${{ parameters.sourceAcrName }}
+      targetAcrName: ${{ parameters.targetAcrName }}
+      repository: 'nhsuk/nhsuk-cms'
+      sourceTag: ${{ parameters.dockerTag }}
+      targetTag: ${{ parameters.dockerTag }}
+
+  - template: acr-docker-promote.yaml
+    parameters:
+      sourceAzureSubscription: ${{ parameters.sourceAzureSubscription }}
+      targetAzureSubscription: ${{ parameters.targetAzureSubscription }}
+      sourceAcrName: ${{ parameters.sourceAcrName }}
+      targetAcrName: ${{ parameters.targetAcrName }}
+      repository: 'nhsuk/haproxy-front-door'
+      sourceTag: ${{ parameters.dockerTag }}
+      targetTag: ${{ parameters.dockerTag }}
+
+  - template: ../infrastructure/landingzone/deploy-container-app-revision.yaml
+    parameters:
+      acrEnvironment: ${{ parameters.acrEnvironment }}
+      baseEnv: ${{ parameters.baseEnv }}
+      env: ${{ parameters.env }}
+      dockertag: ${{ parameters.dockerTag }}
+      region: ${{ parameters.region }}
+      dryrun: ${{ parameters.dryrun }}

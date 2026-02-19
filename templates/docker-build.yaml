@@ -1,0 +1,70 @@
+parameters:
+  - name: environment
+    type: string
+    default: 'int'
+  - name: continueOnError
+    type: boolean
+    default: false
+
+steps:
+# Ensure no sensitive information (e.g., API keys, passwords) is committed to the repository. If secrets are found, the pipeline will fail.
+- task: Gitleaks@3
+  inputs:
+    scanlocation: '.'
+    configtype: 'custom'
+    configfile: '.husky/gitleaks/config/gitleaks.toml'
+    scanmode: 'directory'
+    uploadresults: false
+    reportformat: 'sarif'
+    verbose: true
+
+# Tag the Docker image:
+# - If the build is triggered by a Git tag (e.g., a release), the tag name is used.
+# - Otherwise, a short Git commit hash is used as the tag.
+- bash: |
+    if [[ $(Build.SourceBranch) == *"refs/tags/"* ]]; then
+      echo "Use the git tag as docker tag"
+      echo "##vso[task.setvariable variable=DockerTag;isOutput=True]$(Build.SourceBranchName)"
+    else
+      short_hash=`git rev-parse --short=8 HEAD`
+      echo "Short git hash: $short_hash"
+      echo "##vso[task.setvariable variable=DockerTag;isOutput=True]$short_hash"
+    fi
+  name: 'setDockerTag'
+  displayName: 'Set Docker Tag'
+  enabled: true
+
+# Authenticate with ACR using the service connection 'nhsuk-cms-acr'
+- task: Docker@2
+  displayName: 'Login to ACR'
+  inputs:
+    command: login
+    containerRegistry: 'nhsuk-cms-acr'
+  enabled: true
+
+# Build the Docker image using BuildKit.
+# - BUILDKIT_INLINE_CACHE=1: Stores cache metadata in the image for faster future builds.
+# - --cache-from: Uses the latest image from the production registry to speed up the build process.
+# - -t: Tags the image with the production registry name and the Docker tag (set in Step 2).
+- bash: |
+    DOCKER_BUILDKIT=1 docker build --cache-from=nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms --build-arg BUILDKIT_INLINE_CACHE=1 -t nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:$(setDockerTag.DockerTag) .
+  displayName: 'Build docker image'
+  enabled: true
+
+# Push the built image to the production ACR (nhsukcmsacrproduks) to make it available for live deployments.
+- bash: |
+    docker push nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:$(setDockerTag.DockerTag)
+  displayName: 'Docker push'
+  continueOnError: ${{ parameters.continueOnError }}
+  enabled: true
+
+# Tag and push the image as 'latest' (main branch only):
+# - The image is tagged as 'latest' in the production registry.
+# - This ensures the latest version of the image is always available for production deployments.
+- bash: |
+    docker tag nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:$(setDockerTag.DockerTag) nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:latest
+    docker push nhsukcmsacrproduks.azurecr.io/nhsuk/nhsuk-cms:latest
+  displayName: 'Tag latest'
+  enabled: true
+  continueOnError: ${{ parameters.continueOnError }}
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/main'))

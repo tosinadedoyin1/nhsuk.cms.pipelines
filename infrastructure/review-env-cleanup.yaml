@@ -1,0 +1,125 @@
+# --------------------------------------------------------------------
+# Nightly cleanup of stale review envs (> 5 days old)
+# • runs on a schedule
+# • discovers all stale prefixes via Azure CLI
+# • queues `review-env-destroy.yaml` once per prefix
+# --------------------------------------------------------------------
+name: cleanup-review-env-$(Date:yyyyMMdd)$(Rev:.r)
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+trigger: none
+
+schedules:
+- cron: "0 1 * * *"           # At 01:00 UTC / 02:00 BST
+  displayName: 'Nightly cleanup stale review envs'
+  branches: { include: [ main ] }
+  always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+  - name: environment
+    type: string
+    default: feat
+    values:
+      - feat
+      - int
+      - stag
+
+variables:
+  - template: "/azure-pipelines/infrastructure/landingzone/variables/${{lower(parameters.environment)}}.yaml"
+
+jobs:
+- job: FetchPrefixId
+  displayName: "Find stale review env"
+
+  steps:
+  - task: AzureCLI@2
+    displayName: 'Find stale Prefix Ids'
+    inputs:
+      azureSubscription: ${{ variables.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+
+        # set -euo pipefail
+        RED='\033[0;31m'
+        YELLOW='\033[1;33m'
+        BLUE='\033[0;34m'
+        GREEN='\033[0;32m'
+
+        CUTOFF=$(date -d "-5 days" +%s)
+        echo -e "\n${BLUE}Cut off date (5 days ago): $(date -d "@$CUTOFF" +"%d/%m/%Y")"
+
+        # Find stale prefixes
+        declare -A CREATED
+
+        while IFS=$'\t' read -r prefix created; do
+          [[ -z "$prefix" || -z "$created" ]] && continue
+
+          # Tag is stored as DD/MM/YYYY – convert to YYYY-MM-DD
+          iso=$(echo "$created" | awk -F'/' '{printf "%04d-%02d-%02d", $3, $2, $1}')
+          TS=$(date -d "$iso" +%s 2>/dev/null || echo 0)
+
+          if (( TS < CUTOFF )); then
+            CREATED["$prefix"]="$created"
+          fi
+
+        done < <(
+          az group list \
+            --tag review_env=Yes \
+            --subscription ${{ variables.subscriptionId }} \
+            --query "[].{prefix:tags.review_prefix_id,created:tags.created_date}" \
+            -o tsv
+        )
+
+        PREFIXES="$(printf "%s\n" "${!CREATED[@]}" | sort)"
+        printf "%s\n" "$PREFIXES" > prefixes.txt
+
+        echo -e "\n${BLUE}Prefixes to destroy:"
+        while read p; do
+          printf "  - %s (created_date: %s)\n" "$p" "${CREATED[$p]}"
+        done < prefixes.txt
+
+  # Queue one destroy pipeline per prefix
+  - task: AzureCLI@2
+    displayName: 'Queue Prefix Ids to destroy'
+    inputs:
+      azureSubscription: ${{ variables.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+
+        # set -euo pipefail
+        RED='\033[0;31m'
+        YELLOW='\033[1;33m'
+        BLUE='\033[0;34m'
+        GREEN='\033[0;32m'
+
+        # authenticate for az devops commands
+        export AZURE_DEVOPS_EXT_PAT="$(System.AccessToken)"
+        ORG_URL="https://dev.azure.com/nhsuk"
+        PROJECT="nhsuk.nhsuk-cms" 
+
+        az devops configure --defaults organization="$ORG_URL" project="$PROJECT"
+
+        # test from a branch; keep "main" once merged
+        BRANCH_NAME="$(Build.SourceBranchName)"
+        echo -e "\n${YELLOW}Running pipeline from branch: $BRANCH_NAME"
+
+        while read prefix; do
+          [[ -z "$prefix" ]] && continue
+          echo -e "\n${BLUE}Queuing destroy for reviewPrefixId=$prefix\n"
+
+          az pipelines run \
+            --id "2192" \
+            --branch "$BRANCH_NAME" \
+            --parameters reviewPrefixId="$prefix" environment="${{ parameters.environment }}" requireManualApproval=false
+        done < prefixes.txt

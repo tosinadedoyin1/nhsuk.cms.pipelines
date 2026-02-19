@@ -1,0 +1,25 @@
+pool:
+  vmImage: 'ubuntu-latest'
+
+# This pipeline won't trigger on regular build
+trigger: none
+
+resources:
+  repositories:
+    - repository: cms # identifier for this repo in this pipeline
+      type: github
+      name: nhsuk/nhsuk.cms # id of GitHub repo
+      endpoint: nhsuk  # name of service connection
+
+stages:
+- stage: RunChaosTest
+  displayName: 'Run chaos test'
+  jobs:
+  - job: ChaosTest 
+    steps:
+      - task: AzureCLI@2
+        inputs:
+          azureSubscription: nhsuk-cms-dev-rg-connection
+          scriptType: bash
+          scriptLocation: scriptPath
+          scriptPath: ./scripts/ci/chaos-test.sh

@@ -1,0 +1,155 @@
+parameters:
+- name: databaseAction
+  type: string
+  default: 'unchanged'
+  values:
+  - 'unchanged'
+  - 'empty'
+  - 'sync'
+
+pr: none
+
+trigger:
+  branches:
+    include:
+    - main
+    - refs/tags/*
+  paths:
+    include:
+    - 'infrastructure/*'
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  region: 'uks'
+  terraformVersion: '1.9.0'
+  checkovVersion: '3.2.306'
+  pythonVersion: '3.12.2'
+  infraPath: './infrastructure'
+  # Derived ACR names to avoid hard-coding environment-specific values
+  acrPrefix: 'nhsukcmsappacr'
+  acrInt: '$(acrPrefix)int$(region)'
+  acrStag: '$(acrPrefix)stag$(region)'
+  acrProd: '$(acrPrefix)prod$(region)'
+  acrIntFqdn: '$(acrInt).azurecr.io'
+  acrStagFqdn: '$(acrStag).azurecr.io'
+  acrProdFqdn: '$(acrProd).azurecr.io'
+  # Base image tags
+  haproxyBaseTag: '3.1'
+  redisBaseTag: '4.0.14-alpine'
+
+
+resources:
+  repositories:
+  - repository: network-spoke
+    type: github
+    name: nhsuk/nhsuk.platform.terraform-modules.network-spoke
+    endpoint: nhsuk
+  - repository: wagtail-container-apps
+    type: github
+    name: nhsuk/dct.terraform-modules.wagtail-container-apps
+    endpoint: nhsuk
+  - repository: cms # identifier for this repo in this pipeline
+    type: github
+    name: nhsuk/nhsuk.cms # id of GitHub repo
+    endpoint: nhsuk  # name of service connection
+
+stages:
+
+- stage: Validation
+  displayName: 'Validation'
+  jobs:
+  - template: landingzone/integrate.yaml
+    parameters:
+      environment: 'int'
+      terraformVersion: $(terraformVersion)
+      checkovVersion: $(checkovVersion)
+      pythonVersion: $(pythonVersion)
+      infraPath: $(infraPath)
+
+- stage: DevelopmentLg
+  displayName: 'Development (Legacy)'
+  condition: "false"
+  jobs:
+  - template: deploy.yaml
+    parameters:
+      environment: 'dev'
+      region: $(region)
+      azureSubscription: 'nhsuk-cms-terraform-dev-rg-connection'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infraPath)
+
+- stage: Integration
+  displayName: 'Integration (Landing Zone)'
+  dependsOn: Validation
+  jobs:
+
+  - template: landingzone/deploy.yaml
+    parameters:
+      environment: 'int'
+      acrEnvironment: 'int'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infraPath)
+      jobNamePrefix: 'Apps_'
+      containerAppEnabled: true
+      buildAppImage: false
+      databaseAction: ${{ parameters.databaseAction }}
+
+- stage: StagingLg
+  displayName: 'Staging (Legacy)'
+  dependsOn: DevelopmentLg
+  condition: and(false,succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  jobs:
+  - template: deploy.yaml
+    parameters:
+      environment: 'stag'
+      region: $(region)
+      azureSubscription: 'nhsuk-cms-terraform-stag-rg-connection'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infraPath)
+
+- stage: Staging
+  displayName: 'Staging (landing zone)'
+  dependsOn: Integration
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  jobs:
+  - template: landingzone/deploy.yaml
+    parameters:
+      environment: 'stag'
+      acrEnvironment: 'stag'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infraPath)
+      jobNamePrefix: 'Staging_'
+      containerAppEnabled: true
+      buildAppImage: false
+      databaseAction: ${{ parameters.databaseAction }}
+
+- stage: ProductionLg
+  displayName: 'Production (Legacy)'
+  dependsOn: StagingLg
+  condition: and(false,succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  jobs:
+  - template: deploy.yaml
+    parameters:
+      environment: 'prod'
+      region: $(region)
+      azureSubscription: 'nhsuk-cms-terraform-prod-rg-connection'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infraPath)
+
+- stage: Production
+  displayName: 'Production (landing zone)'
+  condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+  dependsOn: Staging
+  jobs:
+  - template: landingzone/deploy.yaml
+    parameters:
+      environment: 'prod'
+      acrEnvironment: 'prod'
+      terraformVersion: $(terraformVersion)
+      infraPath: $(infrapath)
+      jobNamePrefix: 'Production_'
+      containerAppEnabled: true
+      buildAppImage: false
+      databaseAction: ${{ parameters.databaseAction }}

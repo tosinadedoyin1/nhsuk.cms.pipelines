@@ -1,0 +1,22 @@
+steps:
+
+# Create a database if it does not exist
+- task: AzureCLI@2
+  inputs:
+    azureSubscription: ${{parameters.azureSubscription}}
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      # Replace hyphens with underscores in dbName
+      DB_NAME="$(echo "${{parameters.dbName}}" | sed 's/-/_/g')"
+      if az postgres flexible-server db show -g ${{parameters.resourceGroup}} -s ${{parameters.server}} -d "$DB_NAME" -o none; then
+        echo "Database already exists"
+        echo "##vso[task.setvariable variable=db_created;isOutput=true]false"
+      else
+        az postgres flexible-server db create -g ${{parameters.resourceGroup}} -s ${{parameters.server}} -d "$DB_NAME"
+        echo "Database $DB_NAME created"
+        echo "##vso[task.setvariable variable=db_created;isOutput=true]true"
+      fi
+  displayName: 'Create database'
+  name: createdb
+  enabled: true

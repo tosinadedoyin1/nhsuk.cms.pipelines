@@ -1,0 +1,332 @@
+parameters:
+  - name: environment
+    type: string
+  - name: acrEnvironment
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: infraPath
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+  - name: reviewPrefixId
+    type: string
+    default: ''
+  - name: reviewEnv
+    type: boolean
+    default: false
+  - name: reviewAcrResourceId
+    type: string
+    default: ''
+  - name: databaseAction
+    type: string
+    default: 'unchanged'
+  - name: containerAppEnabled
+    type: boolean
+    default: true
+  - name: imageVersion
+    type: string
+    default: ''
+  - name: jobNamePrefix
+    type: string
+    default: ''
+  - name: buildAppImage
+    type: boolean
+    default: true
+  - name: region
+    type: string
+    default: 'uks'
+
+jobs:
+
+  - job: ${{ parameters.jobNamePrefix }}Plan
+    ${{ if gt(length(parameters.dependsOn), 0) }}:
+      dependsOn: ${{ parameters.dependsOn }}
+
+    variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{lower(parameters.environment)}}.yaml"
+      - ${{ if eq(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ format('terraform{0}.tfstate', parameters.reviewPrefixId) }}
+      - ${{ if ne(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ variables.platformTfStateFileKey }}
+      - ${{ if eq(parameters.reviewEnv, true) }}:
+        - name: reviewEnv
+          value: "true"
+      - ${{ if ne(parameters.reviewEnv, true) }}:
+        - name: reviewEnv
+          value: "false"
+      - name: dbActionTrigger
+        value: "unchanged"
+      - ${{ if and(ne(parameters.imageVersion, ''), eq(parameters.containerAppEnabled, true)) }}:
+        - name: tfImageVersionArg
+          value: -var="image_version=${{ parameters.imageVersion }}"
+      - ${{ if and(eq(parameters.imageVersion, ''), eq(parameters.buildAppImage, true), eq(parameters.containerAppEnabled, true)) }}:
+        - name: tfImageVersionArg
+          value: -var="image_version=$(setTags.DockerTag)"
+      - ${{ if or(ne(parameters.containerAppEnabled, true), and(eq(parameters.imageVersion, ''), ne(parameters.buildAppImage, true))) }}:
+        - name: tfImageVersionArg
+          value: ""
+      - ${{ if parameters.containerAppEnabled }}:
+        - name: tfContainerAppEnabledArg
+          value: '-var="container_app_enabled=true"'
+      - ${{ if not(parameters.containerAppEnabled) }}:
+        - name: tfContainerAppEnabledArg
+          value: '-var="container_app_enabled=false"'
+
+    steps:
+    - script: |
+        echo "##vso[task.setvariable variable=dbActionTrigger]$(date +%s)"
+      displayName: 'Set DB Action Trigger'
+      condition: ne('${{ parameters.databaseAction }}', 'unchanged')
+
+    - checkout: self
+      workspaceRepo: true
+      fetchDepth: 1
+
+    # Checkout the network spoke module repository which the terraform depends on. 
+    # Checking it out, persisting credentials and adding it to .gitconfig enables 
+    # authentication when executing terraform commands.
+    - checkout: network-spoke
+      persistCredentials: true
+      fetchDepth: 1
+    - checkout: wagtail-container-apps
+      persistCredentials: true
+      fetchDepth: 1
+
+
+    - script: |
+        echo "[credential \"https://github.com\"]"
+        tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+        tail -n 2 $(Build.SourcesDirectory)/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+      displayName: 'Combine git configurations'
+
+    - bash: |
+        echo "review_prefix_id   = ${{ parameters.reviewPrefixId }}"
+        echo "tfstateKey   = ${{ variables.tfstateKey }}"
+      displayName: 'Review env Prefix Id'
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: '${{ parameters.terraformVersion }}'
+
+    - task: AzureCLI@2
+      displayName: 'State Container Configuration'
+      inputs:
+        azureSubscription: '${{ variables.serviceConnection }}'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          echo "Checking if tfstate container exists in storage account '${{ variables.platformStorageAccountName }}'"
+
+          set -euo pipefail
+
+          container_exists=$(az storage container exists \
+            --name "${{ variables.platformTfContainerName }}" \
+            --account-name "${{ variables.platformStorageAccountName }}" \
+            --auth-mode login \
+            --query exists -o tsv)
+
+          echo "Container exists: $container_exists"
+
+          if [ "$container_exists" = "false" ]; then
+            echo "Creating container '${{ variables.platformTfContainerName }}' in storage account '${{ variables.platformStorageAccountName }}'"
+            az storage container create \
+              --name "${{ variables.platformTfContainerName }}" \
+              --account-name "${{ variables.platformStorageAccountName }}" \
+              --auth-mode login
+            echo "Container '${{ variables.platformTfContainerName }}' created in storage account '${{ variables.platformStorageAccountName }}'"
+          else
+            echo "Container '${{ variables.platformTfContainerName }}' already exists in storage account '${{ variables.platformStorageAccountName }}'"
+          fi
+          
+          echo "Storage account configured successfully"
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+      displayName: 'Initialise Terraform'
+      inputs:
+        command: 'init'
+        workingDirectory: '${{ parameters.infraPath }}'
+        backendServiceArm: '${{ variables.serviceConnection }}'
+        backendAzureRmResourceGroupName: '${{ variables.platformResourceGroupName }}'
+        backendAzureRmStorageAccountName: '${{ variables.platformStorageAccountName }}'
+        backendAzureRmContainerName: '${{ variables.platformTfContainerName }}'
+        backendAzureRmKey: '${{ variables.tfstateKey }}'
+      env:
+        ARM_USE_AZUREAD: 'true'
+
+    - task: AzureCLI@2
+      displayName: 'Review Terraform State and prepare environment variables for null resources'
+      inputs:
+        azureSubscription: '${{ variables.serviceConnection }}'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        addSpnToEnvironment: true
+        inlineScript: |
+          cd ${{ parameters.infraPath }}
+          
+          echo "=== Current Terraform Configuration ==="
+          echo "Environment: ${{ parameters.environment }}"
+          echo "Working Directory: $(pwd)"
+          
+          echo "=== Key Vault Resources in State ==="
+          terraform state list | grep key_vault || echo "No key vault resources found"
+          
+          echo "=== Current Identity ==="
+          az account show --query user
+      env:
+        ARM_USE_AZUREAD: 'true'
+
+    - ${{ if eq(parameters.buildAppImage, true) }}:
+      - template: /azure-pipelines/templates/docker-build-lz.yaml
+        parameters:
+          environment: ${{ parameters.environment }}
+          acrEnvironment: ${{ parameters.acrEnvironment }}
+          region: ${{ parameters.region }}
+
+
+    - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+      displayName: 'Terraform Plan'
+      inputs:
+        command: 'plan'
+        workingDirectory: '${{ parameters.infraPath }}'
+        environmentServiceNameAzureRM: '${{ variables.serviceConnection }}'
+        commandOptions: '$(tfImageVersionArg) -var-file="environments/${{ parameters.environment }}.tfvars" $(tfContainerAppEnabledArg) -var="created_by=$(Build.RequestedFor)" -var=review_env_enabled=${{ variables.reviewEnv }} -var="review_prefix_id=${{ parameters.reviewPrefixId }}" -var="database_action=${{ parameters.databaseAction }}" -var="database_action_trigger=$(dbActionTrigger)" -out="plan.tfplan"'
+      env:
+        ARM_USE_AZUREAD: 'true'
+        ${{ if ne(parameters.reviewAcrResourceId, '') }}:
+          TF_VAR_review_acr_resource_id: ${{ parameters.reviewAcrResourceId }}
+    - publish: '$(System.DefaultWorkingDirectory)/infrastructure/plan.tfplan'
+      artifact: '$(System.JobAttempt)-${{ parameters.jobNamePrefix }}-terraform-plan-${{ parameters.environment }}'
+
+  - deployment: ${{ parameters.jobNamePrefix }}Apply
+    environment: ${{ parameters.environment }}
+    dependsOn: 
+      - ${{ parameters.jobNamePrefix }}Plan
+
+    variables:
+      - template: "/azure-pipelines/infrastructure/landingzone/variables/${{lower(parameters.environment)}}.yaml"
+      - ${{ if eq(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ format('terraform{0}.tfstate', parameters.reviewPrefixId) }}
+      - ${{ if ne(parameters.reviewEnv, true) }}:
+        - name: tfstateKey
+          value: ${{ variables.platformTfStateFileKey }}
+      - ${{ if eq(parameters.reviewEnv, true) }}:
+        - name: reviewEnv
+          value: "true"
+      - ${{ if ne(parameters.reviewEnv, true) }}:
+        - name: reviewEnv
+          value: "false"
+      
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+            workspaceRepo: true
+            fetchDepth: 1
+          - checkout: wagtail-container-apps
+            persistCredentials: true
+            fetchDepth: 1
+
+          # Checkout the network spoke module repository which the terraform depends on. 
+          # Checking it out, persisting credentials and adding it to .gitconfig enables 
+          # authentication when executing terraform commands.
+          - checkout: network-spoke
+            persistCredentials: true
+            fetchDepth: 1
+
+          - script: |
+              echo "[credential \"https://github.com\"]"
+              tail -n 2 $(Build.SourcesDirectory)/nhsuk.platform.terraform-modules.network-spoke/.git/config >> ~/.gitconfig
+              tail -n 2 $(Build.SourcesDirectory)/dct.terraform-modules.wagtail-container-apps/.git/config >> ~/.gitconfig
+            displayName: 'Combine git configurations'
+
+          - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '${{ parameters.terraformVersion }}'
+
+          - task: ms-devlabs.custom-terraform-tasks.custom-terraform-release-task.TerraformTaskV4@4
+            displayName: 'Initialise Terraform'
+            inputs:
+              command: 'init'
+              workingDirectory: '${{ parameters.infraPath }}'
+              backendServiceArm: '${{ variables.serviceConnection }}'
+              backendAzureRmResourceGroupName: '${{ variables.platformResourceGroupName }}'
+              backendAzureRmStorageAccountName: '${{ variables.platformStorageAccountName }}'
+              backendAzureRmContainerName: '${{ variables.platformTfContainerName }}'
+              backendAzureRmKey: '${{ variables.tfstateKey }}'
+            env:
+              ARM_USE_AZUREAD: 'true'
+
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              source: current
+              artifact: '$(System.JobAttempt)-${{ parameters.jobNamePrefix }}-terraform-plan-${{ parameters.environment }}'
+              patterns: '**/plan.tfplan'
+              path: $(System.DefaultWorkingDirectory)/infrastructure
+
+          - ${{ if eq(parameters.databaseAction, 'sync') }}:
+            - task: AzureCLI@2
+              displayName: "Generate SAS token for DB dump storage container"
+              name: GenerateSASToken
+              inputs:
+                azureSubscription: 'nhsuk-cms-int'
+                scriptType: "bash"
+                scriptLocation: "inlineScript"
+                inlineScript: |
+                  set -eu
+              
+                  # Calculate expiry time (1 hour from now)
+                  expiry=$(date -u -d "1 hour" '+%Y-%m-%dT%H:%MZ')
+              
+                  echo "Generating SAS token for nhsukcmsstintuks/nhsuk-cms-dbdump"
+                  echo "Token will expire at: $expiry"
+              
+                  # Generate SAS token with read and list permissions
+                  sas_token=$(az storage container generate-sas \
+                    --account-name nhsukcmsstintuks \
+                    --name nhsuk-cms-dbdump \
+                    --permissions rl \
+                    --expiry $expiry \
+                    --only-show-errors \
+                    --output tsv)
+              
+                  echo "SAS token generated successfully"
+                  echo "##vso[task.setvariable variable=SASToken;isOutput=true;issecret=true]$sas_token"
+
+            - task: AzureCLI@2
+              displayName: 'Download dbdump from storage to local'
+              name: DownloadDBDump
+              inputs:
+                azureSubscription: 'nhsuk-cms-int'
+                scriptType: 'bash'
+                scriptLocation: 'inlineScript'
+                addSpnToEnvironment: true # adds $servicePrincipalId, $servicePrincipalKey and $tenantId to the env vars
+                workingDirectory: '${{ parameters.infraPath }}'
+                inlineScript: |
+                  sas_token="$(GenerateSASToken.SASToken)"
+                
+                  azcopy copy \
+                      "https://nhsukcmsstintuks.blob.core.windows.net/nhsuk-cms-dbdump/db-dump-latest.dump?$sas_token" \
+                      'db-dump.dump' --recursive
+
+          - task: AzureCLI@2
+            displayName: 'Apply the terraform plan'
+            inputs:
+              azureSubscription: '${{ variables.serviceConnection }}'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              inlineScript: |
+                cd ${{ parameters.infraPath }}
+                terraform apply --auto-approve ./plan.tfplan
+            env:
+              ARM_USE_AZUREAD: 'true'
+              ${{ if eq(parameters.reviewEnv, true) }}:
+                TF_VAR_review_acr_resource_id: $(REVIEW_ACR_ID)

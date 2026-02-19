@@ -1,0 +1,55 @@
+# Archive Page Pipeline
+# This pipeline executes a management command to archive a specific page in a given environment.
+# It targets the Wagtail container app in the specified subscription/environment.
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+  - name: subscription
+    displayName: 'Subscription'
+    type: string
+    default: feat
+    values:
+      - feat
+      - int
+      - stag
+
+  - name: environmentName
+    displayName: 'Environment Name (e.g. "int", "stag", or review ID like "1234"). Max 4 chars.'
+    type: string
+    default: ''
+
+  - name: pageId
+    displayName: 'Page ID'
+    type: number
+    default: 0
+
+stages:
+- stage: DeriveEnvId
+  displayName: 'Derive Environment ID'
+  jobs:
+  - template: infrastructure/landingzone/derive-review-prefix.yaml
+    parameters:
+      reviewId: ${{ parameters.environmentName }}
+
+- stage: ArchivePage
+  displayName: 'Archive Page'
+  dependsOn: DeriveEnvId
+  jobs:
+  - job: ArchivePageJob
+    displayName: 'Execute Archive Command'
+    variables:
+      envPrefix: $[ stageDependencies.DeriveEnvId.SetReviewId.outputs['setVar.reviewPrefixId'] ]
+    steps:
+    - checkout: none
+    
+    - template: templates/aca-exec.yaml
+      parameters:
+        environment: $(envPrefix)
+        azureSubscription: nhsuk-cms-${{ parameters.subscription }}
+        containerName: 'wagtail'
+        command: 'python manage.py manage_page_history ${{ parameters.pageId }} --action archive'
